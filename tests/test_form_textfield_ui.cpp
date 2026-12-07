@@ -68,6 +68,10 @@
 #include <string>
 #include <vector>
 
+#include "helpers/real_keyboard.h"   // one test clicks and types with it (DCA 0134)
+
+namespace realkb = pdfe::test::realkb;
+
 using pdfe::commands::UndoManager;
 using pdfe::forms::FormFieldData;
 using pdfe::forms::FormFieldType;
@@ -613,14 +617,32 @@ TEST_F(FormFieldFontMainWindow, StaleWidgetIndexIsRefused) {
 // directly, so it cannot see MainWindow calling markPageDirty /
 // onPageContentChanged (which would run FormTool::onAnnotationsChanged and
 // drop the edit).
+//
+// DCA 0134: the field is clicked and typed into with the real input path
+// (tests/helpers/real_keyboard.h): the window is shown and active, the click
+// is a real mouse click at the field's position on the canvas, the canvas
+// must then hold the focus, and the keys go to the top-level QWindow. It used
+// to call FormTool::onMousePress and onKeyPress on the window's live tool.
 TEST_F(FormFieldFontMainWindow, MidEditChangeFromThePanelKeepsTheTypingAndCommitUsesTheNewDa) {
-    ASSERT_NO_FATAL_FAILURE(selectFirstField());
+    mw_->resize(1280, 900);
+    ASSERT_TRUE(realkb::showAndActivate(mw_.get()));
+    settle();
+    auto* canvas = mw_->canvasForTesting();
+    ASSERT_NE(canvas, nullptr);
+    const auto clickPdf = [&](const QPointF& p) {
+        const QPoint at =
+            canvas->canvasRectFromPdf(0, QRectF(p.x(), p.y(), 1.0, 1.0)).center().toPoint();
+        ASSERT_TRUE(realkb::clickAt(canvas, at));
+        settle();
+        ASSERT_TRUE(realkb::focusIsOn(mw_.get(), canvas));
+    };
+    ASSERT_NO_FATAL_FAILURE(clickPdf(first_.rect.center()));
+    ASSERT_EQ(panel_->currentWidgetIndex(), 0) << "harness: the panel did not show widget 0";
+    ASSERT_TRUE(c_.group->isVisibleTo(panel_)) << "harness: font group hidden for a text field";
     ASSERT_TRUE(tool_->isEditingField()) << "harness: clicking the text field did not start an edit";
     const std::string valueBefore = field(0).value;
-    for (const QChar ch : QStringLiteral("XYZ")) {
-        QKeyEvent ev(QEvent::KeyPress, 0, Qt::NoModifier, QString(ch));
-        tool_->onKeyPress(&ev);
-    }
+    ASSERT_TRUE(realkb::typeText(mw_.get(), canvas, QStringLiteral("XYZ")));
+    settle();
     ASSERT_EQ(tool_->editBufferForTesting(), "XYZ") << "harness: typing failed";
     const int base = undo_->undoStackSize();
 
@@ -650,8 +672,8 @@ TEST_F(FormFieldFontMainWindow, MidEditChangeFromThePanelKeepsTheTypingAndCommit
     // ...while the typed value is still only in the buffer.
     EXPECT_EQ(mid.value, valueBefore);
 
-    // Commit by clicking outside every field.
-    pressAt(QPointF(5.0, 5.0));
+    // Commit by clicking outside every field (a real click, as above).
+    ASSERT_NO_FATAL_FAILURE(clickPdf(QPointF(5.0, 5.0)));
     EXPECT_FALSE(tool_->isEditingField());
     const FormFieldData after = field(0);
     EXPECT_EQ(after.value, "XYZ") << kB3 << "commit did not write the typed value";

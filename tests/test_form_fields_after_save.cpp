@@ -22,11 +22,38 @@
 //    Form Tool could fill, and nothing said so.
 //
 // The canvas-level test reproduces (1) without a MainWindow. The window-level
-// tests drive the real MainWindow, its real Save action and the canvas click
-// seam, at positions read from the fields' own rectangles.
+// tests drive the real MainWindow at positions read from the fields' own
+// rectangles.
+//
+// HOW THE WINDOW-LEVEL TESTS CLICK, TYPE AND SAVE (DCA 0134, 2026-11-28)
+// ---------------------------------------------------------------------
+// Through tests/helpers/real_keyboard.h. The MainWindow is shown and active.
+// A click is a real mouse click delivered to the top-level QWindow at the
+// canvas position of the field's rectangle (PdfCanvas::canvasRectFromPdf),
+// so Qt's hit test picks the widget and its focus policy gives it the focus;
+// the helper refuses if the canvas is not the widget under the point. Text is
+// typed as key events to the same QWindow after asserting that the canvas has
+// the keyboard focus, so focus routing and the shortcut map decide who gets
+// each key. File > Save is Ctrl+S, sent as a key chord to the window, which
+// reaches saveAction through its shortcut.
+//
+// Before that date these tests typed with QApplication::sendEvent(canvas,
+// QKeyEvent), clicked through the PdfCanvas::clickByPdfCoord seam and called
+// saveAction->trigger(). A key handed straight to the canvas cannot show a
+// click that left the focus elsewhere, nor a shortcut that takes the key
+// first, and that is how "Ctrl+S while typing saves an empty field" went
+// unseen. The two tests that do not type (the canvas-level one and
+// expectSelectToolKeeps) still use the click seam: one has no window, the
+// other asserts what a Select-tool press does NOT do and needs no focus.
+//
+// FormToolStillFillsAFieldAfterFileSave also asserts that its save happened
+// (GitHub #478): the document is no longer modified and the file on disk,
+// opened independently, holds what was typed. Without that a save that failed
+// left the tool's page untouched and the post-save assertions passed anyway.
 //
 // MUTATIONS KILLED (each applied, pdfe_tests rebuilt, FormFieldsAfterSave*
-// run; 2026-11-26, Linux Release):
+// run; 2026-11-26, Linux Release; the first one re-run on the converted file,
+// 2026-11-28, see the pipeline's evidence/phase-3/mutation-checks.md):
 //   * releaseToolPage() removed from PdfCanvas::releaseActiveToolPageCache()
 //     -> 2 fail: CanvasToolStillEditsAfterSaveReleasesTheToolPage,
 //     FormToolStillFillsAFieldAfterFileSave.
@@ -59,10 +86,12 @@
 #include "ui/MainWindow.h"
 #include "ui/PdfCanvas.h"
 
+#include "helpers/real_keyboard.h"
+
 #include <QAction>
 #include <QApplication>
-#include <QKeyEvent>
 #include <QElapsedTimer>
+#include <QKeySequence>
 #include <QTemporaryDir>
 #include <QToolBar>
 #include <QTimer>
@@ -76,6 +105,7 @@
 #include <string>
 
 using namespace pdfe;
+namespace realkb = pdfe::test::realkb;
 
 namespace {
 
@@ -105,15 +135,14 @@ std::optional<forms::FormFieldData> firstField(const std::filesystem::path& path
     return std::nullopt;
 }
 
-// Types @p text into whatever has keyboard focus on @p canvas.
-void typeInto(QWidget* canvas, const QString& text)
+// Types @p text with the real keyboard path: key events to @p mw's top-level
+// QWindow, after asserting that @p canvas is the widget Qt will route them to.
+::testing::AssertionResult typeInto(ui::MainWindow& mw, ui::PdfCanvas* canvas,
+                                    const QString& text)
 {
-    for (const QChar c : text) {
-        QKeyEvent press(QEvent::KeyPress, 0, Qt::NoModifier, QString(c));
-        QApplication::sendEvent(canvas, &press);
-        QKeyEvent release(QEvent::KeyRelease, 0, Qt::NoModifier, QString(c));
-        QApplication::sendEvent(canvas, &release);
-    }
+    auto typed = realkb::typeText(&mw, canvas, text);
+    settle();
+    return typed;
 }
 
 // The first field of @p type on page 0, read-only or not.
@@ -249,26 +278,43 @@ protected:
         ASSERT_TRUE(text_.has_value()) << "test_form.pdf has no editable text field";
     }
 
+    // A shown, active window: real mouse clicks and real keys need one.
     std::unique_ptr<ui::MainWindow> open()
     {
         auto mw = std::make_unique<ui::MainWindow>();
+        mw->resize(1280, 900);
+        EXPECT_TRUE(realkb::showAndActivate(mw.get()));
         mw->openFile(QString::fromStdString(work_.string()));
         settle();
         return mw;
     }
 
+    // File > Save as the user's Ctrl+S: the key chord saveAction declares,
+    // pressed on the window while the canvas has the focus. The action is
+    // looked up only to read its shortcut; it is not triggered from here.
     static void save(ui::MainWindow& mw)
     {
         auto* save = mw.findChild<QAction*>(QStringLiteral("saveAction"));
         ASSERT_NE(save, nullptr);
-        save->trigger();
+        ASSERT_TRUE(save->isEnabled());
+        const QKeySequence seq = save->shortcut();
+        ASSERT_EQ(seq.count(), 1) << "saveAction has no single-chord shortcut";
+        const QKeyCombination chord = seq[0];
+        ASSERT_TRUE(realkb::pressKey(&mw, mw.canvasForTesting(), chord.key(),
+                                     chord.keyboardModifiers()));
         settle();
     }
 
+    // A real mouse click on page 0 at PDF point @p p, after which the canvas
+    // must hold the keyboard focus.
     static void click(ui::MainWindow& mw, const QPointF& p)
     {
-        ASSERT_TRUE(mw.canvasForTesting()->clickByPdfCoord(0, p.x(), p.y()));
+        ui::PdfCanvas* canvas = mw.canvasForTesting();
+        const QPoint at =
+            canvas->canvasRectFromPdf(0, QRectF(p.x(), p.y(), 1.0, 1.0)).center().toPoint();
+        ASSERT_TRUE(realkb::clickAt(canvas, at));
         settle();
+        ASSERT_TRUE(realkb::focusIsOn(&mw, canvas));
     }
 
     QTemporaryDir tmp_;
@@ -286,16 +332,35 @@ TEST_F(FormFieldsAfterSaveWindow, FormToolStillFillsAFieldAfterFileSave)
     forms::FormTool* ft = activeFormTool(canvas);
     ASSERT_NE(ft, nullptr) << "the Form Tool is not the canvas's tool";
 
-    click(*mw, text_->rect.center());
+    ASSERT_NO_FATAL_FAILURE(click(*mw, text_->rect.center()));
     ASSERT_TRUE(ft->isEditingField()) << "a click on the field before the save must start an edit";
-    typeInto(canvas, QStringLiteral("abc"));
-    click(*mw, QPointF(text_->rect.right() + 150, text_->rect.bottom() + 150));  // commit
+    ASSERT_TRUE(typeInto(*mw, canvas, QStringLiteral("abc")));
+    const std::string typed = text_->value + "abc";
+    ASSERT_EQ(ft->editBufferForTesting(), typed) << "typing did not reach the field";
+    ASSERT_NO_FATAL_FAILURE(
+        click(*mw, QPointF(text_->rect.right() + 150, text_->rect.bottom() + 150)));  // commit
+    ASSERT_FALSE(ft->isEditingField()) << "premise: the click away committed the edit";
 
-    save(*mw);
+    auto* undo = mw->findChild<commands::UndoManager*>();
+    ASSERT_NE(undo, nullptr);
+    ASSERT_FALSE(undo->isClean()) << "premise: the typed text made the document modified";
+
+    ASSERT_NO_FATAL_FAILURE(save(*mw));
+
+    // GitHub #478: the save must have HAPPENED before anything is claimed
+    // about the state it leaves. The document is no longer modified, and the
+    // file on disk, opened with a document of the test's own, has the text.
+    ASSERT_TRUE(undo->isClean()) << "File > Save did not save: the document is still modified";
+    {
+        const auto onDisk = firstField(work_, forms::FormFieldType::Text);
+        ASSERT_TRUE(onDisk.has_value()) << "the saved file cannot be reopened or lost its field";
+        ASSERT_EQ(onDisk->fieldName, text_->fieldName);
+        ASSERT_EQ(onDisk->value, typed) << "the saved file does not hold the typed text";
+    }
 
     ft = activeFormTool(canvas);
     ASSERT_NE(ft, nullptr) << "the save replaced the Form Tool";
-    click(*mw, text_->rect.center());
+    ASSERT_NO_FATAL_FAILURE(click(*mw, text_->rect.center()));
     EXPECT_TRUE(ft->isEditingField())
         << "after File > Save a click on the field no longer starts an edit";
 }
@@ -334,7 +399,7 @@ TEST_F(FormFieldsAfterSaveWindow, SelectToolFillsATextFieldAfterReopen)
     ASSERT_NE(dynamic_cast<annotations::SelectTool*>(canvas->currentTool()), nullptr)
         << "precondition: a freshly opened document starts on the Select tool";
 
-    click(*mw, text_->rect.center());
+    ASSERT_NO_FATAL_FAILURE(click(*mw, text_->rect.center()));
     forms::FormTool* ft = activeFormTool(canvas);
     ASSERT_NE(ft, nullptr) << "a Select-tool click on a text field did not reach the form editor";
     EXPECT_TRUE(ft->isEditingField()) << "a Select-tool click on a text field did not start an edit";
@@ -348,7 +413,7 @@ TEST_F(FormFieldsAfterSaveWindow, SelectToolFillsATextFieldAfterReopen)
         << "the field-creation toolbar appeared and moved the page under the mouse";
 
     // The edit holds the saved value and takes typing.
-    typeInto(canvas, QStringLiteral("X"));
+    ASSERT_TRUE(typeInto(*mw, canvas, QStringLiteral("X")));
     EXPECT_NE(ft->editBufferForTesting().find("saved"), std::string::npos)
         << "edit buffer: '" << ft->editBufferForTesting() << "'";
     EXPECT_NE(ft->editBufferForTesting().find('X'), std::string::npos)
@@ -365,7 +430,7 @@ TEST_F(FormFieldsAfterSaveWindow, SelectToolTogglesACheckboxAfterReopen)
     ui::PdfCanvas* canvas = mw->canvasForTesting();
     ASSERT_NE(dynamic_cast<annotations::SelectTool*>(canvas->currentTool()), nullptr);
 
-    click(*mw, box->rect.center());
+    ASSERT_NO_FATAL_FAILURE(click(*mw, box->rect.center()));
 
     // Read the value back from the live document, the way MainWindow sees it.
     forms::FormManager mgr(mw->documentForTesting()->context());
@@ -398,7 +463,7 @@ TEST_F(FormFieldsAfterSaveWindow, SelectToolStillSelectsOrdinaryAnnotationsAndEm
         }
         ASSERT_FALSE(mgr.getFormFieldAt(page.get(), empty).has_value());
     }
-    click(*mw, empty);
+    ASSERT_NO_FATAL_FAILURE(click(*mw, empty));
     EXPECT_NE(dynamic_cast<annotations::SelectTool*>(canvas->currentTool()), nullptr)
         << "a click on empty page space switched away from the Select tool";
 }

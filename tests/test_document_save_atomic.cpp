@@ -47,6 +47,16 @@
 #include <string>
 #include <system_error>
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>  // GitHub #477: the external no-share-delete injector
+#endif
+
 #ifndef TEST_FIXTURES_DIR
 #define TEST_FIXTURES_DIR "."
 #endif
@@ -101,14 +111,20 @@ protected:
 // (1) An atomic-replace FAILURE must leave the ORIGINAL byte-intact and the
 // Document usable — never a deleted original nor a dead (null-handle) Document.
 //
-// Injection: hold a live Page across save(). The Page keeps the source
-// fz_document open (fz_keep_document), so the atomic rename-over of the original
-// cannot delete the still-open destination — MoveFileExW fails every one of its
-// 10×100ms retries and save() throws AT THE ATOMIC-REPLACE STEP (the R2-04
-// failure branch). This is the exact residual-file-lock holder proven by
-// test_document_save_file_lock.cpp (HeldPageLocksFullRewriteSave), and unlike a
-// temp-file lock it does NOT interfere with pdf_save_document writing the temp,
-// so the throw genuinely originates at the replace, not the temp write.
+// Injection: hold an EXTERNAL no-share-delete read handle on the destination
+// across save() — the shape of a slow A/V scanner or indexer. Superseding the
+// destination needs every open handle on it to grant FILE_SHARE_DELETE, so the
+// replace fails all of commitOverWithRetry's 10×100ms retries and save() throws
+// AT THE ATOMIC-REPLACE STEP (the R2-04 failure branch). It does NOT interfere
+// with pdf_save_document writing the temp, so the throw genuinely originates at
+// the replace, not the temp write.
+//
+// (This injection used to be "hold a live Page across the save" — the Page kept
+// MuPDF's CRT file handle open, which had no FILE_SHARE_DELETE. GitHub #477
+// removed that lock on purpose: the document now opens through a share-delete
+// stream, so a held Page no longer fails the replace and an external holder is
+// needed to reach this branch. test_document_save_file_lock.cpp pins the new
+// held-Page contract.)
 //
 // NOTE on the atomic-vs-remove-first mutation: a lock on the destination that
 // fails the rename ALSO fails the old remove-first code's remove() of that same
@@ -135,17 +151,20 @@ TEST_F(DocumentSaveAtomicTest, AtomicReplaceFailurePreservesOriginalAndKeepsDocU
     const std::string originalBytes = readAll(tempPdf);
     ASSERT_FALSE(originalBytes.empty());
 
-    // Inject the atomic-replace failure: a held live Page locks the source file.
-    std::unique_ptr<pdfe::core::Page> holder = doc->page(0);
-    ASSERT_NE(holder, nullptr);
+    // Inject the atomic-replace failure: an external read handle WITHOUT
+    // FILE_SHARE_DELETE on the destination (the A/V-scanner shape). GitHub #477.
+    HANDLE externalHolder = ::CreateFileW(
+        tempPdf.native().c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    ASSERT_NE(externalHolder, INVALID_HANDLE_VALUE)
+        << "could not stage the external no-share-delete holder";
 
-    // (a) save threw (the held Page blocks the rename-over of the original).
+    // (a) save threw (the external holder blocks the rename-over).
     EXPECT_ANY_THROW(doc->save(tempPdf))
         << "save must throw when the original cannot be atomically replaced";
 
-    // Drop the holder — safe: it kept the OLD (pre-save) document alive, distinct
-    // from the ORIGINAL that save() reopened on failure.
-    holder.reset();
+    // Release the holder before verifying the on-disk state.
+    ::CloseHandle(externalHolder);
 
     // (b) the ORIGINAL bytes are UNCHANGED — never deleted, never truncated.
     const std::string afterBytes = readAll(tempPdf);

@@ -146,6 +146,7 @@
 #include "signatures/DocMdpSaveGuard.h"
 #include "TrustAnchorDialog.h"
 #include "TestDialogSeam.h"
+#include "SignedChangeGuard.h"  // GitHub #515 / #517
 #include "ImagePropertiesPanel.h"
 #include "MetadataDialog.h"
 #include "ComplianceDialog.h"
@@ -2597,6 +2598,9 @@ MainWindow::MainWindow(QWidget* parent)
                 report(QStringLiteral("err|no-indices"));
                 return;
             }
+            // DCA 0134: as onExtractPages does, so this pipe still writes
+            // what Extract Pages writes.
+            checkpointInProgressFormEdit();
             try {
                 pdfe::core::extractPagesToFile(
                     muPdfContext_, document_.get(), indices,
@@ -3365,6 +3369,9 @@ MainWindow::MainWindow(QWidget* parent)
                 testSaveAsPipe_->blockSignals(false);
                 return;
             }
+            // DCA 0134: as onSaveAsFile does, so this pipe still writes what
+            // Save As writes.
+            const auto formEdit = commitInProgressFormEdit();
             try {
                 std::filesystem::path target = qStringToPath(path);
                 if (bookmarkPanel_) bookmarkPanel_->commitToDocument(document_.get());
@@ -3395,6 +3402,7 @@ MainWindow::MainWindow(QWidget* parent)
             } catch (...) {
                 // Swallow — tests check file state on disk, not exceptions.
             }
+            resumeFormEdit(formEdit);
             testSaveAsPipe_->blockSignals(true);
             testSaveAsPipe_->clear();
             testSaveAsPipe_->blockSignals(false);
@@ -3620,6 +3628,19 @@ MainWindow::MainWindow(QWidget* parent)
         }
     });
 
+    // DCA 0133: the canvas caught an exception from the active tool (see
+    // PdfCanvas::guardedToolDispatch). It has already logged it; say so where
+    // the user will see it. Same wording pattern as createFormField's
+    // "Could not create form field: %1".
+    connect(canvas_, &PdfCanvas::toolDispatchFailed, this,
+        [this](const QString& /*action*/, const QString& message) {
+            if (statusBar()) {
+                statusBar()->showMessage(
+                    tr("The tool could not complete that action: %1").arg(message),
+                    5000);
+            }
+        });
+
     // Connect canvas signals
     connect(canvas_, &PdfCanvas::pageChanged, this, &MainWindow::onPageChanged);
     connect(canvas_, &PdfCanvas::zoomChanged, this, &MainWindow::onZoomChanged);
@@ -3790,7 +3811,10 @@ MainWindow::MainWindow(QWidget* parent)
 
 MainWindow::SessionEndDecision MainWindow::handleSessionEnd(bool allowsInteraction)
 {
-    if (!hasUnsavedChanges()) {
+    // DCA 0134: text still being typed into a form field is an unsaved change.
+    // If the session end is then cancelled, the edit is reopened.
+    std::optional<pdfe::forms::FormEditSession> formEdit;
+    if (!hasUnsavedChangesAfterCommittingEdits(&formEdit)) {
         return SessionEndDecision::Proceed;
     }
 
@@ -3813,13 +3837,17 @@ MainWindow::SessionEndDecision MainWindow::handleSessionEnd(bool allowsInteracti
 
     switch (promptSaveOnClose()) {
     case CloseAction::Cancel:
+        resumeFormEdit(formEdit);   // the user stays: back into the field
         return SessionEndDecision::Cancel;
     case CloseAction::Save:
         onSaveFile();
         // A failed save must not let the session end quietly — abort the
         // shutdown so the user can deal with it (same rule as closeEvent).
-        return hasUnsavedChanges() ? SessionEndDecision::Cancel
-                                   : SessionEndDecision::Proceed;
+        if (hasUnsavedChanges()) {
+            resumeFormEdit(formEdit);
+            return SessionEndDecision::Cancel;
+        }
+        return SessionEndDecision::Proceed;
     case CloseAction::Discard:
         break;
     }
@@ -3878,6 +3906,20 @@ MainWindow::~MainWindow()
     // an explicit close.
     if (document_) {
         document_->setDocumentEventCallback(nullptr);
+    }
+
+    // DCA 0134. The Form Properties panel is a child widget: it is destroyed
+    // by ~QWidget, AFTER this class's own members (document_, formManager_)
+    // are gone. If its value box has the keyboard focus, hiding the window
+    // on the way down takes the focus out of it, QLineEdit emits
+    // editingFinished, the panel emits fieldValueChanged, and
+    // onFormFieldValueChanged ran on the destroyed document_ (SIGSEGV in
+    // Document::pageCount, found by the first test that typed into the box
+    // and did not press Return). Cut the panel's signals to this window while
+    // everything is still alive. The panel's own destructor does the same for
+    // its child widgets, but it runs too late to help here.
+    if (formPropertiesPanel_) {
+        disconnect(formPropertiesPanel_, nullptr, this, nullptr);
     }
 
     // Clear the undo/redo stacks while the members the queued commands point
@@ -4099,9 +4141,14 @@ void MainWindow::closeEvent(QCloseEvent* event)
 {
     // UI-KB-07 — prompt to save unsaved changes before exit.
     // Skip the prompt when there is no document or no pending edits.
-    if (hasUnsavedChanges()) {
+    // DCA 0134: text still being typed into a form field is a pending edit.
+    // The commit closes the edit; if the window then stays open (Cancel, or
+    // a save that failed), the edit is reopened, as after File > Save.
+    std::optional<pdfe::forms::FormEditSession> formEdit;
+    if (hasUnsavedChangesAfterCommittingEdits(&formEdit)) {
         switch (promptSaveOnClose()) {
         case CloseAction::Cancel:
+            resumeFormEdit(formEdit);
             event->ignore();
             return;
         case CloseAction::Save:
@@ -4109,6 +4156,7 @@ void MainWindow::closeEvent(QCloseEvent* event)
             // If save failed (file still dirty), abort the close so the
             // user doesn't lose the unsaved work.
             if (hasUnsavedChanges()) {
+                resumeFormEdit(formEdit);
                 event->ignore();
                 return;
             }
@@ -4148,6 +4196,135 @@ void MainWindow::closeEvent(QCloseEvent* event)
     }
 
     QMainWindow::closeEvent(event);
+}
+
+// ---------------------------------------------------------------------------
+// DCA 0134: form text that is typed but not committed.
+// ---------------------------------------------------------------------------
+
+std::optional<pdfe::forms::FormEditSession> MainWindow::commitInProgressFormEdit()
+{
+    std::optional<pdfe::forms::FormEditSession> session;
+    if (!document_ || !canvas_) return session;
+    try {
+        // The panel first: its commit (onFormFieldValueChanged) hands the
+        // text to the Form Tool's buffer as well, so the tool's commit below
+        // cannot write an older text over it.
+        if (formPropertiesPanel_) {
+            formPropertiesPanel_->commitPendingTextEdit();
+        }
+        if (auto* formTool =
+                dynamic_cast<pdfe::forms::FormTool*>(canvas_->currentTool())) {
+            session = formTool->commitEditForSave();
+        }
+    } catch (const std::exception& e) {
+        // A field that has gone away under the edit: there is nothing left
+        // to commit the text to. The write goes ahead without it.
+        qWarning("Committing the form text being typed failed: %s", e.what());
+        if (statusBar_) {
+            statusBar_->showMessage(
+                tr("The text being typed into the form field could not be kept: %1")
+                    .arg(QString::fromUtf8(e.what())),
+                5000);
+        }
+    }
+    return session;
+}
+
+void MainWindow::resumeFormEdit(
+    const std::optional<pdfe::forms::FormEditSession>& session)
+{
+    if (!session || !document_ || !canvas_) return;
+    try {
+        canvas_->resumeFormFieldEdit(*session);
+    } catch (const std::exception& e) {
+        qWarning("Reopening the form field edit failed: %s", e.what());
+    }
+}
+
+void MainWindow::checkpointInProgressFormEdit()
+{
+    resumeFormEdit(commitInProgressFormEdit());
+}
+
+bool MainWindow::hasUnsavedChangesAfterCommittingEdits(
+    std::optional<pdfe::forms::FormEditSession>* committed)
+{
+    auto session = commitInProgressFormEdit();
+    if (committed) *committed = std::move(session);
+    return hasUnsavedChanges();
+}
+
+std::optional<pdfe::forms::FormPendingEdit> MainWindow::uncommittedFormText() const
+{
+    if (!document_ || !canvas_) return std::nullopt;
+    if (formPropertiesPanel_) {
+        if (auto fromPanel = formPropertiesPanel_->pendingTextEdit()) {
+            return fromPanel;
+        }
+    }
+    if (auto* formTool = dynamic_cast<pdfe::forms::FormTool*>(canvas_->currentTool())) {
+        return formTool->pendingEdit();
+    }
+    return std::nullopt;
+}
+
+void MainWindow::installAutosaveHooks()
+{
+    if (!autosaveManager_) return;
+    autosaveManager_->setUncommittedEditProbe([this]() -> std::string {
+        const auto pending = uncommittedFormText();
+        if (!pending) return {};
+        // Identifies the field and the text. The engine keeps it in memory
+        // and compares it with the previous one; it is never written out.
+        return std::to_string(pending->pageIndex) + ":" +
+               std::to_string(pending->widgetIndex) + ":" + pending->text;
+    });
+    autosaveManager_->setPreSnapshotFlush([this]() {
+        if (bookmarkPanel_) bookmarkPanel_->commitToDocument(document_.get());
+        writeUncommittedFormTextForSnapshot();
+    });
+    autosaveManager_->setPostSnapshotRestore([this]() {
+        restoreFormTextAfterSnapshot();
+    });
+}
+
+void MainWindow::writeUncommittedFormTextForSnapshot()
+{
+    snapshotFieldRestore_.reset();
+    if (!document_ || !formManager_) return;
+    const auto pending = uncommittedFormText();
+    if (!pending) return;
+    if (pending->pageIndex < 0 || pending->pageIndex >= document_->pageCount()) return;
+    auto page = document_->page(pending->pageIndex);
+    if (!page) return;
+    // Straight through the FormManager: no command, so no undo entry, and
+    // no page-content notification, so the open edit is not disturbed.
+    //
+    // The value being replaced is read and the restore is recorded BEFORE
+    // the write. setFieldValue writes the value and then regenerates the
+    // appearance; if the second step throws, the value is already in the
+    // live document. Recorded afterwards, the restore would never run and
+    // the typed text would stay in the document with no undo entry and
+    // nothing for Escape to revert.
+    SnapshotFieldRestore restore;
+    restore.pageIndex = pending->pageIndex;
+    restore.widgetIndex = pending->widgetIndex;
+    restore.value = formManager_->getFormField(page.get(), pending->widgetIndex).value;
+    snapshotFieldRestore_ = restore;
+    formManager_->setFieldValue(page.get(), pending->widgetIndex, pending->text);
+}
+
+void MainWindow::restoreFormTextAfterSnapshot()
+{
+    if (!snapshotFieldRestore_) return;
+    const SnapshotFieldRestore restore = std::move(*snapshotFieldRestore_);
+    snapshotFieldRestore_.reset();
+    if (!document_ || !formManager_) return;
+    if (restore.pageIndex < 0 || restore.pageIndex >= document_->pageCount()) return;
+    auto page = document_->page(restore.pageIndex);
+    if (!page) return;
+    formManager_->setFieldValue(page.get(), restore.widgetIndex, restore.value);
 }
 
 bool MainWindow::hasUnsavedChanges() const
@@ -6327,7 +6504,11 @@ void MainWindow::createAnnotationToolBar()
                 }
                 return;
             }
-            const int pageIndex = canvas_->currentPage();
+            // DCA 0133: the page the selected field is on. The widget index
+            // above is an index into THAT page; pairing it with
+            // canvas_->currentPage() deleted another page's field.
+            const int pageIndex = formPropertiesPanel_->currentPageIndex();
+            if (pageIndex < 0 || pageIndex >= document_->pageCount()) return;
             auto page = document_->page(pageIndex);
             if (!page) return;
 
@@ -7776,45 +7957,10 @@ void MainWindow::openFile(const QString& filePath)
         // Metadata
         metadataManager_ = std::make_unique<pdfe::metadata::MetadataManager>(muPdfContext_);
 
-        // Enable JavaScript for form calculations -- gated by
-        // AppSettings::javaScriptEnabled() (default OFF). Phase-3
-        // corpus runs measured concrete network-resolution leakage
-        // from MuPDF's /AA, /OpenAction, and AcroForm /CO handlers
-        // when JS was unconditionally enabled at document load. The
-        // user-opt-in default closes that auto-fire path.
-        // Settings -> Security -> "Allow JavaScript in PDF forms"
-        // is the intended UX to flip this on for trusted documents.
-        //
-        // Pipeline b3f19d72 phase-12 test seam: PDFE_ENABLE_JS=1
-        // forces JavaScript on for automated testing without touching
-        // the persistent QSettings store. Mirrors PDFE_USE_QT_FILE_DIALOG.
-        const bool jsEnabledBySetting =
-            appSettings_ && appSettings_->javaScriptEnabled();
-        const bool jsEnabledByEnv =
-            qgetenv("PDFE_ENABLE_JS") == "1";
-        if (document_->pageCount() > 0 && (jsEnabledBySetting || jsEnabledByEnv)) {
-            auto firstPage = document_->page(0);
-            jsEngine_->enable(firstPage.get());
-        }
-
-        // Pipeline E phase-9: wire document-level JS event callback so
-        // Document::save/saveAs/destructor fire willSave/didSave/willClose
-        // through JavaScriptEngine. Capture document_ raw pointer (not
-        // this) — the callback fires in destructor where 'this' may
-        // already be in a teardown path.
-        if (jsEngine_ && document_->pageCount() > 0) {
-            pdfe::core::Document* docPtr = document_.get();
-            pdfe::forms::JavaScriptEngine* jsPtr = jsEngine_.get();
-            document_->setDocumentEventCallback(
-                [docPtr, jsPtr](const std::string& name) {
-                    if (!docPtr || !jsPtr) return;
-                    if (docPtr->pageCount() <= 0) return;
-                    auto pg = docPtr->page(0);
-                    if (!pg) return;
-                    jsPtr->fireDocumentEvent(name, pg.get());
-                }
-            );
-        }
+        // Form JavaScript (gated by the setting) and the document-event
+        // callback. Both attach to the Document object, so they live in one
+        // function that every site which installs a new Document calls.
+        bindJavaScriptToCurrentDocument();
 
         // Install the tool that the toolbar already SAYS is active.
         //
@@ -8061,9 +8207,14 @@ void MainWindow::openFile(const QString& filePath)
         // meant to be the in-memory state as it is; the overhang it carries is
         // cropped when the recovered document is saved, by the ordinary
         // Save / Save As path.
-        autosaveManager_->setPreSnapshotFlush([this]() {
-            if (bookmarkPanel_) bookmarkPanel_->commitToDocument(document_.get());
-        });
+        //
+        // DCA 0134: text still being typed into a form field is the third
+        // thing a snapshot has to carry. It is NOT committed here, for the
+        // reason the crop is not run: a commit is an undo entry, the end of
+        // the open edit and a blur/validate script, all on a timer in the
+        // middle of typing. installAutosaveHooks() writes the text into the
+        // field for the snapshot and takes it out again afterwards.
+        installAutosaveHooks();
         // autosave-coverage Phase-5 (UI-E2E test seam): allow the periodic
         // autosave interval to be shortened via PDFE_AUTOSAVE_INTERVAL_MS so a
         // live-autosave UI test need not wait the full 30 s default. 100% inert
@@ -8225,10 +8376,26 @@ void MainWindow::onSaveFile()
         return;
     }
 
+    // GitHub #517: the pages of this signed file were changed after the user
+    // was told the result can be saved only under a new name.
+    if (saveWouldOverwriteSignedOriginal(currentFileName_)) {
+        if (statusBar_) {
+            statusBar_->showMessage(
+                tr("This signed file is not overwritten: choose a new name"), 5000);
+        }
+        onSaveAsFile();
+        return;
+    }
+
     // F10 / WIN-69: ask Windows not to force-close us inside the
     // temp-write → atomic-rename window. Scoped to the whole save (RAII),
     // released on every exit path including the throwing one.
     ShutdownBlocker shutdownBlock(this, tr("PDFE is saving your document."));
+
+    // DCA 0134: text still being typed into a form field goes into the
+    // document before it is written. The edit is reopened below, so Ctrl+S in
+    // the middle of typing leaves the user typing.
+    const auto formEdit = commitInProgressFormEdit();
 
     try {
         std::filesystem::path filePath = qStringToPath(currentFileName_);
@@ -8294,9 +8461,11 @@ void MainWindow::onSaveFile()
         }
         updateWindowTitle();
         statusBar_->showMessage(tr("File saved"), 3000);
+        resumeFormEdit(formEdit);
     } catch (const std::exception& e) {
         QMessageBox::critical(this, tr("Save Error"),
             tr("Failed to save file: %1").arg(e.what()));
+        resumeFormEdit(formEdit);
     }
 }
 
@@ -8326,6 +8495,20 @@ void MainWindow::onSaveAsFile()
     }
 
     if (fileName.isEmpty()) {
+        return;
+    }
+
+    // GitHub #517: never over the signed file whose pages were changed.
+    if (saveWouldOverwriteSignedOriginal(fileName)) {
+        QMessageBox box(QMessageBox::Warning, tr("Save As"),
+            tr("\"%1\" is the signed file, and saving the changed pages over it "
+               "would invalidate its signatures. Choose a different name.")
+                .arg(QFileInfo(fileName).fileName()),
+            QMessageBox::Ok, this);
+        box.setObjectName(QStringLiteral("signedOriginalSaveAsRefusedDialog"));
+        box.setAccessibleName(tr("Save As Refused"));
+        pdfe::ui::testseam::registerDialogIntrospection(&box);
+        box.exec();
         return;
     }
 
@@ -8376,6 +8559,10 @@ void MainWindow::onSaveAsFile()
     // F10 / WIN-69: same shutdown block as onSaveFile — Save As now also has a
     // temp-write → atomic-rename window whenever it OVERWRITES an existing file.
     ShutdownBlocker shutdownBlock(this, tr("PDFE is saving your document."));
+
+    // DCA 0134: as in onSaveFile. After the path is chosen, so cancelling
+    // the dialog leaves the edit exactly as it was.
+    const auto formEdit = commitInProgressFormEdit();
 
     try {
         std::filesystem::path filePath = qStringToPath(fileName);
@@ -8440,9 +8627,11 @@ void MainWindow::onSaveAsFile()
         updateWindowTitle();
         statusBar_->setFileName(QFileInfo(fileName).fileName());
         statusBar_->showMessage(tr("File saved as %1").arg(QFileInfo(fileName).fileName()), 3000);
+        resumeFormEdit(formEdit);
     } catch (const std::exception& e) {
         QMessageBox::critical(this, tr("Save Error"),
             tr("Failed to save file: %1").arg(e.what()));
+        resumeFormEdit(formEdit);
     }
 }
 
@@ -9412,6 +9601,10 @@ void MainWindow::onPrint()
                    " open but native print is suppressed";
     }
 
+    // DCA 0134: what is printed is the document, and text still being typed
+    // into a form field is not in it yet. Commit it, and reopen the edit.
+    checkpointInProgressFormEdit();
+
     PrintDialog dialog(document_.get(), canvas_->currentPage(), this);
     pdfe::ui::testseam::registerDialogIntrospection(&dialog);
     if (dialog.exec() == QDialog::Accepted) {
@@ -9482,8 +9675,14 @@ bool MainWindow::isPrintEnabled() const
 bool MainWindow::deleteSelectedAnnotation()
 {
     if (!document_ || !annotationManager_ || !undoManager_) return false;
-    int pageIdx = canvas_ ? canvas_->currentPage() : 0;
     if (selectedAnnotationIndex_ < 0) return false;
+    // DCA 0133: the page the selection is ON. selectedAnnotationIndex_ is an
+    // index into that page's annotation list and is recorded together with
+    // selectedAnnotationPageIndex_; this used canvas_->currentPage(), so with
+    // the selection on a page that was visible but not central it deleted
+    // another page's annotation or threw "Annotation index out of range".
+    const int pageIdx = selectedAnnotationPageIndex_;
+    if (pageIdx < 0 || pageIdx >= document_->pageCount()) return false;
     onCommentPanelDelete(pageIdx, selectedAnnotationIndex_);
     return true;
 }
@@ -10027,6 +10226,9 @@ void MainWindow::onPrintPreview()
     options.range = pdfe::core::PrintRange::AllPages;
     options.fromPage = 1;
     options.toPage = document_->pageCount();
+
+    // DCA 0134: as in onPrint.
+    checkpointInProgressFormEdit();
 
     PrintPreviewDialog dialog(document_.get(), options, this);
     dialog.exec();
@@ -10700,6 +10902,10 @@ void MainWindow::updateProhibitedFeatureBanner()
 
 void MainWindow::closeDocument()
 {
+    // GitHub #517: the Save-As-only mark belongs to the document being closed.
+    signedOriginalDocument_ = nullptr;
+    signedOriginalPath_.clear();
+
     // Close sticky note popup
     if (stickyNotePopup_) {
         stickyNotePopup_->closePopup();
@@ -12010,8 +12216,8 @@ void MainWindow::onAnnotationToolSelected(QAction* action)
         // Keep a raw pointer for lambda captures before moving
         auto* formToolRaw = formTool.get();
 
-        formTool->fieldSelected = [this](int widgetIndex) {
-            onFormFieldSelected(widgetIndex);
+        formTool->fieldSelected = [this](int pageIndex, int widgetIndex) {
+            onFormFieldSelected(pageIndex, widgetIndex);
         };
         formTool->fieldDeselected = [this]() {
             onFormFieldDeselected();
@@ -12072,6 +12278,8 @@ void MainWindow::onAnnotationToolSelected(QAction* action)
         // happens so the toolbar reflects it. Programmatic
         // setChecked(false) is allowed even inside the exclusive QActionGroup
         // (exclusivity constrains user toggles, not code).
+        // DCA 0136: placing a Signature field also leaves creation mode, so
+        // this runs after that placement too. The Form Tool stays current.
         formTool->creationModeExited = [this]() {
             for (QAction* act :
                  {formTextFieldAction_, formCheckboxAction_,
@@ -12609,10 +12817,6 @@ void MainWindow::createFormField(int pageIndex,
     auto page = document_->page(pageIndex);
     if (!page) return;
 
-    // Generate a unique field name
-    static int fieldCounter = 0;
-    std::string fieldName = "Field" + std::to_string(++fieldCounter);
-
     // Field creation runs MuPDF object mutation + appearance generation,
     // which can fz_throw (surfaced as a MuPdfException) — e.g. when the
     // form structure has been disrupted by a prior flatten or after a
@@ -12621,6 +12825,14 @@ void MainWindow::createFormField(int pageIndex,
     // would unwind through the Qt event loop and std::terminate the process.
     // Guard it like every other MainWindow mutation (surface, don't die).
     try {
+        // DCA 0135: a name the DOCUMENT does not use, "Field<N>" with the
+        // smallest free N. This was a function-static counter, which started
+        // again at 1 in every process and never looked at the document, so
+        // the first field placed in a reopened document was a second
+        // "Field1". Inside the try: reading the field tree can fail like any
+        // other MuPDF call.
+        const std::string fieldName =
+            formManager_->unusedFieldName(document_.get(), "Field", /*bareBaseFirst=*/false);
         auto cmd = std::make_unique<pdfe::forms::CreateFormFieldCommand>(
             formManager_.get(), page.get(), type, rect, fieldName);
         commandPages_.push_back(std::move(page));
@@ -13162,6 +13374,7 @@ void MainWindow::onDeletePages()
     if (result != QMessageBox::Yes) {
         return;
     }
+    if (!confirmSignedPageChange()) return;  // GitHub #517
 
     // Use DeletePageRangeCommand for multiple pages
     std::vector<int> stdIndices(indices.begin(), indices.end());
@@ -13192,6 +13405,7 @@ void MainWindow::onInsertBlankPage()
         }
     }
 
+    if (!confirmSignedPageChange()) return;  // GitHub #517
     auto cmd = std::make_unique<pdfe::commands::InsertBlankPageCommand>(
         document_.get(), insertAt, widthPt, heightPt);
     undoManager_->execute(std::move(cmd));
@@ -13236,6 +13450,7 @@ void MainWindow::onInsertPagesFromFile()
             return;
         }
 
+        if (!confirmSignedPageChange()) return;  // GitHub #517
         int insertAt = canvas_->currentPage() + 1;
         int sourceStart = 0;
         int sourceEnd = sourceDoc->pageCount() - 1;
@@ -13287,6 +13502,10 @@ void MainWindow::onExtractPages()
         return;
     }
 
+    // DCA 0134: the extracted pages are written from the live document, so
+    // text still being typed into a form field goes in first.
+    checkpointInProgressFormEdit();
+
     try {
         std::vector<int> stdIndices(indices.begin(), indices.end());
         std::filesystem::path outputPath = qStringToPath(fileName);
@@ -13311,6 +13530,7 @@ void MainWindow::onMovePageUp()
     if (!document_ || !canvas_ || !undoManager_) return;
     int from = canvas_->currentPage();
     if (from <= 0) return;  // already at top
+    if (!confirmSignedPageChange()) return;  // GitHub #517
     auto cmd = std::make_unique<pdfe::commands::MovePageCommand>(
         document_.get(), from, from - 1);
     undoManager_->execute(std::move(cmd));
@@ -13323,6 +13543,7 @@ void MainWindow::onMovePageDown()
     if (!document_ || !canvas_ || !undoManager_) return;
     int from = canvas_->currentPage();
     if (from < 0 || from >= document_->pageCount() - 1) return;  // at end
+    if (!confirmSignedPageChange()) return;  // GitHub #517
     auto cmd = std::make_unique<pdfe::commands::MovePageCommand>(
         document_.get(), from, from + 1);
     undoManager_->execute(std::move(cmd));
@@ -13339,6 +13560,11 @@ void MainWindow::onPageMoved(int fromIndex, int toIndex)
     if (fromIndex == toIndex) {
         return;
     }
+    if (!confirmSignedPageChange()) {  // GitHub #517
+        // The panel may already show the dragged order; put it back.
+        onDocumentStructureChanged();
+        return;
+    }
 
     auto cmd = std::make_unique<pdfe::commands::MovePageCommand>(
         document_.get(), fromIndex, toIndex);
@@ -13352,6 +13578,40 @@ void MainWindow::onPageMoved(int fromIndex, int toIndex)
         actualTo = toIndex - 1;
     }
     canvas_->goToPage(actualTo);
+}
+
+bool MainWindow::confirmSignedPageChange()
+{
+    // GitHub #517: Document::runSignedRewriteGuard would refuse every save of
+    // the result (Save AND Save As). Ask first; a Proceed is the guard's own
+    // consent route (AcceptLoss), and the signed file becomes Save-As-only.
+    const bool asks = pdfe::ui::signedchange::signaturesAtRisk(document_.get()) > 0;
+    if (!pdfe::ui::signedchange::confirm(this, document_.get(),
+                                         pdfe::ui::signedchange::Change::PageOperation,
+                                         currentFileName_)) {
+        return false;
+    }
+    if (asks) {
+        signedOriginalDocument_ = document_.get();
+        signedOriginalPath_ = currentFileName_;
+    }
+    return true;
+}
+
+bool MainWindow::saveWouldOverwriteSignedOriginal(const QString& target) const
+{
+    if (!document_ || signedOriginalDocument_ != document_.get()
+        || signedOriginalPath_.isEmpty() || target.isEmpty()) {
+        return false;
+    }
+    std::error_code ec;
+    const auto a = qStringToPath(target);
+    const auto b = qStringToPath(signedOriginalPath_);
+    if (std::filesystem::equivalent(a, b, ec)) return true;
+    // Not resolvable (e.g. the file was removed): compare the names.
+    return QFileInfo(target).absoluteFilePath().compare(
+               QFileInfo(signedOriginalPath_).absoluteFilePath(),
+               Qt::CaseInsensitive) == 0;
 }
 
 void MainWindow::onDocumentStructureChanged(bool preserveCommandPages)
@@ -13571,16 +13831,26 @@ void MainWindow::onExportFormData()
         return;
     }
 
-    QString fileName = QFileDialog::getSaveFileName(
-        this,
-        tr("Export Form Data"),
-        QString(),
-        tr("XFDF Files (*.xfdf);;All Files (*)")
-    );
+    // DCA 0134: honour a test-injected path before the native save dialog, as
+    // every other save dialog in this file does (GAP-A14). Inert in
+    // production (the queue is only fillable via PDFE_TEST_PIPES or a test).
+    QString fileName = pdfe::ui::testseam::takeFileDialogPath();
+    if (fileName.isEmpty()) {
+        fileName = QFileDialog::getSaveFileName(
+            this,
+            tr("Export Form Data"),
+            QString(),
+            tr("XFDF Files (*.xfdf);;All Files (*)")
+        );
+    }
 
     if (fileName.isEmpty()) {
         return;
     }
+
+    // DCA 0134: the export is the fields' values, so text still being typed
+    // into one goes in first.
+    checkpointInProgressFormEdit();
 
     try {
         std::string xfdf = formDataIO_->exportToXfdf(document_.get(), formManager_.get());
@@ -13736,6 +14006,11 @@ void MainWindow::onFlattenForm()
         return;
     }
 
+    // DCA 0134: flattening bakes each field's value into the page for good.
+    // Text still being typed into a field goes in first; the edit is not
+    // reopened, the field is about to stop existing.
+    commitInProgressFormEdit();
+
     try {
         int currentPageIndex = canvas_ ? canvas_->currentPage() : 0;
         auto page = document_->page(currentPageIndex);
@@ -13768,14 +14043,23 @@ void MainWindow::onFlattenForm()
     }
 }
 
-void MainWindow::onFormFieldSelected(int widgetIndex)
+// DCA 0133. The page comes from the Form Tool, which is bound to the page that
+// was clicked. This used to be canvas_->currentPage() -- the page under the
+// vertical centre of the viewport -- which is a different page whenever the
+// click lands on a page that is visible but not central. The lookup below then
+// threw "Widget index out of range" out of the canvas's mouse handler (the
+// centre page had no widget at that index), or returned the centre page's
+// field at that index and the panel described the wrong field.
+void MainWindow::onFormFieldSelected(int pageIndex, int widgetIndex)
 {
     if (!document_ || !formManager_ || !canvas_) {
         return;
     }
+    if (pageIndex < 0 || pageIndex >= document_->pageCount()) {
+        return;
+    }
 
-    int currentPageIndex = canvas_->currentPage();
-    auto page = document_->page(currentPageIndex);
+    auto page = document_->page(pageIndex);
     if (!page) return;
 
     auto fieldData = formManager_->getFormField(page.get(), widgetIndex);
@@ -13798,9 +14082,23 @@ void MainWindow::onFormFieldValueChanged(pdfe::forms::FormFieldData data)
         return;
     }
 
-    // The panel edited a value; commit it via command for undo support
-    int currentPageIndex = canvas_->currentPage();
-    auto page = document_->page(currentPageIndex);
+    // The panel edited a value; commit it via command for undo support.
+    //
+    // DCA 0133: on the page the panel's field is ON (FormManager stamps every
+    // FormFieldData with it), not on canvas_->currentPage(). The viewport's
+    // centre page is unrelated to the field being edited; committing there
+    // wrote the panel's text into another page's field at the same index.
+    const int fieldPageIndex = data.pageIndex;
+    if (fieldPageIndex < 0 || fieldPageIndex >= document_->pageCount()) {
+        qWarning("Form field edit dropped: the field carries page %d of %d",
+                 fieldPageIndex, document_->pageCount());
+        if (statusBar_) {
+            statusBar_->showMessage(
+                tr("That form field no longer exists; select it again."), 3000);
+        }
+        return;
+    }
+    auto page = document_->page(fieldPageIndex);
     if (!page) return;
 
     commandPages_.push_back(std::move(page));
@@ -13855,7 +14153,7 @@ void MainWindow::onFormFieldValueChanged(pdfe::forms::FormFieldData data)
         ft->syncEditBuffer(data.value);
     }
 
-    canvas_->refreshPage(currentPageIndex);
+    canvas_->refreshPage(fieldPageIndex);
     updateWindowTitle();
 }
 
@@ -14566,14 +14864,25 @@ void MainWindow::onApplyRedactions()
         return;
     }
 
-    QMessageBox::StandardButton reply = QMessageBox::warning(this,
-        tr("Apply Redactions"),
+    const QString confirmText =
         tr("This will permanently and irreversibly remove content under %1 redaction mark(s).\n\n"
            "This action cannot be undone. The undo history will be cleared.\n\n"
-           "Continue?").arg(markCount),
-        QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
-
-    if (reply != QMessageBox::Yes) return;
+           "Continue?").arg(markCount);
+    if (pdfe::ui::signedchange::signaturesAtRisk(document_.get()) > 0) {
+        // GitHub #515: the save below would be refused by the signature guard
+        // AFTER the redactions were burnt in. Say so in the one confirmation;
+        // only its Proceed consents (AcceptLoss), Cancel changes nothing.
+        if (!pdfe::ui::signedchange::confirm(
+                this, document_.get(), pdfe::ui::signedchange::Change::Redaction,
+                currentFileName_, confirmText.left(confirmText.lastIndexOf(QLatin1String("\n\n"))))) {
+            return;
+        }
+    } else {
+        QMessageBox::StandardButton reply = QMessageBox::warning(this,
+            tr("Apply Redactions"), confirmText,
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+        if (reply != QMessageBox::Yes) return;
+    }
 
     // Capture the mark geometry BEFORE applying, because applying clears it and
     // Step 4 below needs it to verify. This is the only point at which the
@@ -14759,12 +15068,36 @@ void MainWindow::onApplyRedactions()
             }
         }
 
+        // GitHub #455 / #456: content under the marks that this apply could not
+        // remove (images inside patterns, soft-mask groups or Type 3 glyphs; a
+        // redacted image that other placements still draw). Found by
+        // applyAllRedactions while the marks existed. The report names it and
+        // never calls it removed: the headline loses "Successfully", and the
+        // verifier's "not recoverable" line, which is about text, is replaced.
+        QString unremovedNote;
+        if (!result.unredacted.empty()) {
+            QStringList lines;
+            for (const auto& u : result.unredacted)
+                lines << QString::fromStdString(pdfe::redaction::describeUnredactedContent(u));
+            unremovedNote = tr("\n\nNOT REMOVED — content under the redaction marks that could not be "
+                               "removed and is still in the saved file:\n  • %1")
+                                .arg(lines.join(QStringLiteral("\n  • ")));
+            if (!verifyFailed && !verifyNote.isEmpty()) {
+                verifyNote = tr("\n\nThe text under the marks was verified as removed. The content "
+                                "listed above was NOT removed.");
+            }
+        }
+
         const QString body =
-            tr("Successfully applied %1 redaction(s) on %2 page(s).%3%4")
+            (unremovedNote.isEmpty()
+                 ? tr("Successfully applied %1 redaction(s) on %2 page(s).%3%4")
+                 : tr("Applied %1 redaction(s) on %2 page(s).%3%4"))
                 .arg(result.marksApplied).arg(result.pagesAffected)
                 .arg(rewriteOk ? "" : tr("\n\nNote: Document revision cleanup was skipped."))
-                .arg(verifyNote);
-        if (verifyFailed) {
+                .arg(unremovedNote + verifyNote);
+        if (!unremovedNote.isEmpty()) {
+            QMessageBox::warning(this, tr("Redactions Applied — Content Not Removed"), body);
+        } else if (verifyFailed) {
             QMessageBox::warning(this, tr("Redactions Applied — Not Verified"), body);
         } else {
             QMessageBox::information(this, tr("Redactions Applied"), body);
@@ -14846,6 +15179,22 @@ void MainWindow::onSaveWithEncryption()
     if (fileName.isEmpty()) {
         return;
     }
+
+    writeEncryptedCopy(settings, fileName);
+}
+
+// The write half of onSaveWithEncryption(), after the settings dialog and the
+// file dialog. Separate so that a test can run it (saveWithEncryptionForTesting):
+// neither dialog has a seam that returns settings.
+void MainWindow::writeEncryptedCopy(const pdfe::encryption::EncryptionSettings& settings,
+                                    const QString& fileName)
+{
+    if (!document_ || !encryptionManager_) return;
+
+    // DCA 0134: this writes the live document to another file, so text still
+    // being typed into a form field goes in first. The document's pages are
+    // not rebuilt by a copy, so the edit is reopened at once.
+    checkpointInProgressFormEdit();
 
     try {
         std::filesystem::path outputPath = qStringToPath(fileName);
@@ -14966,15 +15315,25 @@ void MainWindow::onRemovePassword()
 {
     if (!document_ || !encryptionManager_) return;
 
-    QString fileName = QFileDialog::getSaveFileName(
-        this,
-        tr("Save Unencrypted Copy"),
-        currentFileName_,
-        tr("PDF Files (*.pdf);;All Files (*)")
-    );
+    // DCA 0134: honour a test-injected path before the native save dialog, as
+    // every other save dialog in this file does (GAP-A14). Inert in
+    // production (the queue is only fillable via PDFE_TEST_PIPES or a test).
+    QString fileName = pdfe::ui::testseam::takeFileDialogPath();
+    if (fileName.isEmpty()) {
+        fileName = QFileDialog::getSaveFileName(
+            this,
+            tr("Save Unencrypted Copy"),
+            currentFileName_,
+            tr("PDF Files (*.pdf);;All Files (*)")
+        );
+    }
     if (fileName.isEmpty()) {
         return;
     }
+
+    // DCA 0134: the copy is written from the live document, so text still
+    // being typed into a form field goes in first.
+    checkpointInProgressFormEdit();
 
     try {
         std::filesystem::path outputPath = qStringToPath(fileName);
@@ -15062,6 +15421,34 @@ void MainWindow::onSignDocument()
         return;
     }
 
+    // DCA 0134: commit text still being typed into a form field BEFORE the
+    // signature field is created. The reason is order on the undo stack.
+    // The save in signTargetFieldWithOptions commits the text as well, so
+    // without this line a successful sign still writes it. But the rollback
+    // below, for a sign that fails, is ONE undo(), and it has to remove the
+    // created field. A commit made after the field was created would be the
+    // newest entry instead: the undo would take the text and leave the
+    // stray field (mutation C04 fails exactly
+    // AFailedSignRollsBackItsFieldAndKeepsTheTypedText).
+    commitInProgressFormEdit();
+
+    // DCA 0135: a name the document does not use. This was the literal
+    // "Signature" every time, so the second field this flow created in a
+    // document, or the first in a document that already had a field of that
+    // name, was a second field called "Signature".
+    std::string signatureFieldName;
+    try {
+        signatureFieldName = formManager_
+            ? formManager_->unusedFieldName(document_.get(), "Signature",
+                                            /*bareBaseFirst=*/true)
+            : std::string("Signature");
+    } catch (const std::exception&) {
+        showSigningError(
+            tr("The document's form fields could not be read, so a signature "
+               "field could not be added."));
+        return;
+    }
+
     // GitHub #360 — the field created here is speculative until the flow
     // commits to the signed save; every abort below rolls it back so the
     // signature-field count returns to its pre-sign baseline.
@@ -15069,7 +15456,7 @@ void MainWindow::onSignDocument()
         auto page = document_->page(fieldPage);
         if (!page) return;
         auto cmd = std::make_unique<pdfe::signatures::CreateSignatureFieldCommand>(
-            signatureManager_.get(), page.get(), "Signature", fieldRect);
+            signatureManager_.get(), page.get(), signatureFieldName, fieldRect);
         undoManager_->execute(std::move(cmd));
         commandPages_.push_back(std::move(page));
     }
@@ -15192,6 +15579,14 @@ bool MainWindow::placeVisualSignature(int pageIndex, const QRectF& rect,
     if (!opts.reason.empty()) {
         contents += tr(" Reason: %1.").arg(QString::fromStdString(opts.reason));
     }
+    // DCA 0134: placing the stamp below goes through the annotation-created
+    // path, and an edit the Form Tool has open does not survive it: without
+    // this commit the typed text is gone afterwards (mutation C05). The
+    // likely route is FormTool::onAnnotationsChanged, which drops an open
+    // edit whenever a page's annotation set changes; that was not traced.
+    // Commit the text first.
+    commitInProgressFormEdit();
+
     auto page = document_->page(pageIndex);
     if (!page) return false;
     try {
@@ -15300,6 +15695,128 @@ void MainWindow::rebindPanelsToCurrentDocument()
     }
 }
 
+// DCA 0132 — see the header. Moved here unchanged from openFile(), so that a
+// Document object installed by any other route gets the same two bindings.
+void MainWindow::bindJavaScriptToCurrentDocument()
+{
+    if (!document_ || !jsEngine_) {
+        return;
+    }
+
+    // Enable JavaScript for form calculations -- gated by
+    // AppSettings::javaScriptEnabled() (default OFF). Phase-3
+    // corpus runs measured concrete network-resolution leakage
+    // from MuPDF's /AA, /OpenAction, and AcroForm /CO handlers
+    // when JS was unconditionally enabled at document load. The
+    // user-opt-in default closes that auto-fire path.
+    // Settings -> Security -> "Allow JavaScript in PDF forms"
+    // is the intended UX to flip this on for trusted documents.
+    //
+    // Pipeline b3f19d72 phase-12 test seam: PDFE_ENABLE_JS=1
+    // forces JavaScript on for automated testing without touching
+    // the persistent QSettings store. Mirrors PDFE_USE_QT_FILE_DIALOG.
+    const bool jsEnabledBySetting =
+        appSettings_ && appSettings_->javaScriptEnabled();
+    const bool jsEnabledByEnv =
+        qgetenv("PDFE_ENABLE_JS") == "1";
+    if (document_->pageCount() > 0 && (jsEnabledBySetting || jsEnabledByEnv)) {
+        auto firstPage = document_->page(0);
+        jsEngine_->enable(firstPage.get());
+    }
+
+    // Pipeline E phase-9: wire document-level JS event callback so
+    // Document::save/saveAs/destructor fire willSave/didSave/willClose
+    // through JavaScriptEngine. Capture document_ raw pointer (not
+    // this) — the callback fires in destructor where 'this' may
+    // already be in a teardown path.
+    if (jsEngine_ && document_->pageCount() > 0) {
+        pdfe::core::Document* docPtr = document_.get();
+        pdfe::forms::JavaScriptEngine* jsPtr = jsEngine_.get();
+        document_->setDocumentEventCallback(
+            [docPtr, jsPtr, count = documentEventCount_](const std::string& name) {
+                ++*count;
+                if (!docPtr || !jsPtr) return;
+                if (docPtr->pageCount() <= 0) return;
+                auto pg = docPtr->page(0);
+                if (!pg) return;
+                jsPtr->fireDocumentEvent(name, pg.get());
+            }
+        );
+    }
+}
+
+// DCA 0132 — see the header. One list, three callers (the sign's success
+// path, its recovery reopen, and the failed recovery reopen).
+//
+// Order matters in two places: the canvas lets go of its tools before the
+// text pipeline they call into is destroyed, and the autosave engine is
+// repointed last, once everything a snapshot's pre-flush can reach is live.
+void MainWindow::rebindDocumentHoldersAfterReplace(const QString& sourcePath)
+{
+    pdfe::core::Document* doc = document_.get();
+
+    // The image tool reads a raw Document* and a raw Page* (toolPage_, a Page
+    // of the outgoing document). Remember what it showed, then let go of both.
+    const std::optional<ImageToolSaveState> imageToolState =
+        doc ? imageToolStateForSave() : std::nullopt;
+    if (imageTool_) {
+        imageTool_->clearPage();
+    }
+    toolPage_.reset();
+
+    // Rendering stack and canvas. TileRenderer stores the Document* it was
+    // constructed with and TileCache holds tiles rendered from it, so both are
+    // rebuilt (GitHub #360, #372). setDocument() releases the active tool's
+    // page and the text-edit tool; clearDocument() does the same with no
+    // document left.
+    if (doc) {
+        tileCache_ = std::make_unique<pdfe::rendering::TileCache>();
+        tileRenderer_ = std::make_unique<pdfe::rendering::TileRenderer>(doc);
+        canvas_->setDocument(doc, tileCache_.get(), tileRenderer_.get());
+    } else {
+        if (canvas_) canvas_->clearDocument();
+        tileRenderer_.reset();
+        tileCache_.reset();
+    }
+
+    // The text pipeline is built lazily, once per document, and OcrPipeline
+    // and CoordMapper keep the Document* they were built with. Destroy it;
+    // initTreComponents() rebuilds it for the current document on next use.
+    // The scanned-page edit stack holds object references the pipeline's
+    // writer releases, so it goes first (closeDocument() order).
+    releaseImageEditStack();
+    imageEditPos_ = -1;
+    destroyTreComponents();
+
+    // Panels that store a raw Document* (GitHub #379), and the signature list.
+    rebindPanelsToCurrentDocument();
+    if (signaturePanel_) {
+        if (doc && signatureManager_) {
+            signaturePanel_->setSignatures(signatureManager_->listSignatures(doc));
+        } else {
+            signaturePanel_->clear();
+        }
+    }
+
+    // The image tool, back on a Page of the current document.
+    rebindImageToolAfterSave(imageToolState);
+
+    // JavaScript enable and the document-event callback live on the Document
+    // object, so the new one has neither until they are redone.
+    bindJavaScriptToCurrentDocument();
+
+    // The autosave engine holds a raw Document* and the source path it writes
+    // into its sidecars. Its timer keeps running across the replacement.
+    if (autosaveManager_) {
+        if (doc) {
+            autosaveManager_->rebindDocument(doc, qStringToPath(sourcePath));
+        } else {
+            autosaveManager_->rebindDocument(nullptr, {});
+            autosaveManager_.reset();
+        }
+    }
+}
+
 bool MainWindow::signTargetFieldWithOptions(
     int targetPage, int targetWidget,
     const pdfe::signatures::SigningOptions& opts,
@@ -15370,6 +15887,15 @@ bool MainWindow::signTargetFieldWithOptions(
         }
         if (savePath.isEmpty()) return false;
 
+        // DCA 0134: text still being typed into a form field goes into the
+        // document before this save, as before File > Save. (When this flow
+        // created the signature field, onSignDocument already committed it,
+        // ahead of the creation, and this is a no-op.) The edit is not
+        // reopened afterwards: the document is replaced by the signed file
+        // below, and typing into a signed document should start with a
+        // deliberate click.
+        commitInProgressFormEdit();
+
         // ui-tweaks phase-4: the save-time crop, before this Save As. That is
         // safe here: this is a plain full Save As of the document as it is
         // BEFORE the new signature is applied (signField below signs the saved
@@ -15404,6 +15930,36 @@ bool MainWindow::signTargetFieldWithOptions(
 
         // Close current and reopen from new path
         std::filesystem::path newPath = qStringToPath(savePath);
+
+        // GitHub #501: text alignments still waiting in the queue go into the
+        // file BEFORE it is signed, the same close-flush-reopen File > Save As
+        // performs. Left in the queue they were missing from the signed file,
+        // the window still read as modified, and the next Save rewrote the
+        // signed document to apply them.
+        if (alignmentPipeline_ && alignmentPipeline_->pendingPageCount() > 0) {
+            // PIN BEFORE THE RELEASE — see flushAlignmentPipelineIfPending.
+            std::error_code alignSrcEc;
+            std::FILE* alignSource =
+                pdfe::core::openDenyWriteReadStream(newPath, alignSrcEc);
+            // Release every handle on the saved file so the flush can publish
+            // over it: no worker may still be rendering the old document, and
+            // the tool's page holds it open. From here on the old document is
+            // gone, so a failure below must reopen from savePath (the catch).
+            if (canvas_) canvas_->clearCurrentTool();
+            if (tileRenderer_) {
+                tileRenderer_->cancelAll();
+                tileRenderer_->waitForDone();
+            }
+            if (tileCache_) tileCache_->invalidateAll();
+            toolPage_.reset();
+            documentReplaced = true;
+            document_.reset();
+            if (!flushAlignmentPipelineIfPending(newPath, alignSource)) {
+                throw pdfe::core::PdfeException(
+                    "the pending text alignments could not be applied before signing");
+            }
+        }
+
         document_ = pdfe::core::Document::open(muPdfContext_, newPath);
         documentReplaced = true;
 
@@ -15429,30 +15985,14 @@ bool MainWindow::signTargetFieldWithOptions(
         // Reopen to refresh state after signing
         document_ = pdfe::core::Document::open(muPdfContext_, newPath);
 
-        // The rendering infrastructure binds to the Document by RAW pointer at
-        // construction: TileRenderer stores a Document* (set once in its ctor)
-        // and TileCache holds page-keyed tiles rendered from it. Neither is
-        // repointed when document_ is reassigned, so the tileRenderer_ built for
-        // the pre-sign document now dangles at freed memory, and the very next
-        // canvas_->setDocument() -> requestVisibleTiles() -> TileRenderer::
-        // requestTile() dereferences it through m_document->createDisplayList()
-        // (0xC0000005). Rebuild both against the reopened document, exactly as
-        // openFile() does, before the canvas can ask them to render.
-        tileCache_ = std::make_unique<pdfe::rendering::TileCache>();
-        tileRenderer_ = std::make_unique<pdfe::rendering::TileRenderer>(document_.get());
-        canvas_->setDocument(document_.get(), tileCache_.get(), tileRenderer_.get());
-
-        // Update signature panel
-        auto updatedSigs = signatureManager_->listSignatures(document_.get());
-        signaturePanel_->setSignatures(updatedSigs);
+        // Everything openFile() bound to the pre-sign Document object now
+        // points at freed memory: the tile renderer and cache (GitHub #360),
+        // the canvas (GitHub #372), the panels (GitHub #379), and the autosave
+        // engine, text pipeline, image tool and document-event callback
+        // (DCA 0132). One shared list repoints them all, before the canvas can
+        // repaint or the autosave timer can tick.
+        rebindDocumentHoldersAfterReplace(savePath);
         signaturePanelDock_->show();
-
-        // GitHub #379 — the panels bind a raw Document* in openFile() and
-        // nowhere else, so after the reopen above every one of them still
-        // held the freed pre-sign document; the next panel refresh (comment
-        // tree rebuild, thumbnail regeneration, search, …) was a UAF.
-        // Rebind them here, alongside the tileRenderer_/canvas rebuild.
-        rebindPanelsToCurrentDocument();
 
         statusBar_->showMessage(tr("Document signed successfully"), 5000);
         return true;
@@ -15503,34 +16043,24 @@ bool MainWindow::signTargetFieldWithOptions(
                     }
                 }
 
-                tileCache_ = std::make_unique<pdfe::rendering::TileCache>();
-                tileRenderer_ = std::make_unique<pdfe::rendering::TileRenderer>(
-                    document_.get());
-                canvas_->setDocument(document_.get(), tileCache_.get(),
-                                     tileRenderer_.get());
                 currentFileName_ = savePath;
                 documentDisplayName_.clear();
                 updateWindowTitle();
-                if (signaturePanel_) {
-                    signaturePanel_->setSignatures(
-                        signatureManager_->listSignatures(document_.get()));
-                }
-                // GitHub #379 — same rebind as the success path: the
-                // recovery reopen above replaced document_ too, so the
-                // panels' pre-sign pointers are just as freed here.
-                rebindPanelsToCurrentDocument();
+                // The same shared rebind as the success path (GitHub #372,
+                // GitHub #379, DCA 0132): the recovery reopen replaced
+                // document_ too, so every holder is just as stale here.
+                rebindDocumentHoldersAfterReplace(savePath);
             } catch (const std::exception& e3) {
                 // Even the recovery reopen failed. Unbind the rendering
                 // stack entirely so nothing can repaint through the freed
                 // Document* — a blank canvas beats a UAF.
                 qWarning("Sign-failure recovery reopen failed: %s", e3.what());
-                if (canvas_) canvas_->clearDocument();
-                tileRenderer_.reset();
-                tileCache_.reset();
                 document_.reset();
-                // GitHub #379 — with no live document left, clear the
-                // panels too; their pre-sign pointers are freed memory.
-                rebindPanelsToCurrentDocument();
+                // With no document left the shared rebind clears every holder
+                // instead: canvas, rendering stack, panels (GitHub #379), and
+                // the autosave engine, text pipeline and image tool
+                // (DCA 0132), whose pre-sign pointers are freed memory.
+                rebindDocumentHoldersAfterReplace(QString());
             }
         }
 

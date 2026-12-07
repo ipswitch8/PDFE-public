@@ -493,6 +493,24 @@ void FormFieldPropertiesPanel::clear() {
     updatingFields_ = false;
 }
 
+std::optional<pdfe::forms::FormPendingEdit> FormFieldPropertiesPanel::pendingTextEdit() const {
+    if (updatingFields_ || !editorStack_ || editorStack_->currentIndex() != 0) return std::nullopt;
+    if (currentData_.widgetIndex < 0 || currentData_.isReadOnly) return std::nullopt;
+    std::string text = textEdit_->text().toStdString();
+    if (text == currentData_.value) return std::nullopt;
+    pdfe::forms::FormPendingEdit pending;
+    pending.pageIndex = currentData_.pageIndex;
+    pending.widgetIndex = currentData_.widgetIndex;
+    pending.text = std::move(text);
+    return pending;
+}
+
+void FormFieldPropertiesPanel::commitPendingTextEdit() {
+    if (pendingTextEdit().has_value()) {
+        onTextValueChanged();
+    }
+}
+
 void FormFieldPropertiesPanel::onTextValueChanged() {
     // Guard: only emit when the single-line editor is the active stack page.
     // editingFinished can fire after focus loss even after clear()/setFormField()

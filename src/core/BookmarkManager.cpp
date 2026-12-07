@@ -34,6 +34,10 @@ class BookmarkManager::Impl {
 public:
     std::shared_ptr<MuPdfContext> context;
     std::vector<std::shared_ptr<BookmarkNode>> tree;
+    // GitHub #501: true once the in-memory tree may differ from the document's
+    // outline (any mutator ran since load() or the last commit()). commit()
+    // writes nothing, and forces no full rewrite, while it is false.
+    bool dirty = false;
 
     explicit Impl(std::shared_ptr<MuPdfContext> ctx) : context(std::move(ctx)) {}
 
@@ -115,6 +119,7 @@ BookmarkManager::~BookmarkManager() = default;
 std::vector<std::shared_ptr<BookmarkNode>> BookmarkManager::load(Document* doc) {
     BookmarkExtractor extractor(pImpl->context);
     pImpl->tree = extractor.extract(doc);
+    pImpl->dirty = false;
     return pImpl->tree;
 }
 
@@ -126,6 +131,7 @@ BookmarkPath BookmarkManager::createBookmark(
     const BookmarkPath& parentPath, const std::string& title,
     const BookmarkDest& destination)
 {
+    pImpl->dirty = true;
     auto node = std::make_shared<BookmarkNode>();
     node->title = title;
     node->destination = destination;
@@ -148,11 +154,13 @@ BookmarkPath BookmarkManager::createBookmark(
 }
 
 void BookmarkManager::renameBookmark(const BookmarkPath& path, const std::string& newTitle) {
+    pImpl->dirty = true;
     auto node = pImpl->nodeAt(path);
     if (node) node->title = newTitle;
 }
 
 void BookmarkManager::deleteBookmark(const BookmarkPath& path) {
+    pImpl->dirty = true;
     std::vector<std::shared_ptr<BookmarkNode>>* vec = nullptr;
     int idx = 0;
     if (pImpl->locate(path, vec, idx)) {
@@ -161,11 +169,13 @@ void BookmarkManager::deleteBookmark(const BookmarkPath& path) {
 }
 
 void BookmarkManager::setDestination(const BookmarkPath& path, const BookmarkDest& destination) {
+    pImpl->dirty = true;
     auto node = pImpl->nodeAt(path);
     if (node) node->destination = destination;
 }
 
 BookmarkPath BookmarkManager::moveBookmarkUp(const BookmarkPath& path) {
+    pImpl->dirty = true;
     std::vector<std::shared_ptr<BookmarkNode>>* vec = nullptr;
     int idx = 0;
     if (!pImpl->locate(path, vec, idx) || idx == 0) return path;
@@ -176,6 +186,7 @@ BookmarkPath BookmarkManager::moveBookmarkUp(const BookmarkPath& path) {
 }
 
 BookmarkPath BookmarkManager::moveBookmarkDown(const BookmarkPath& path) {
+    pImpl->dirty = true;
     std::vector<std::shared_ptr<BookmarkNode>>* vec = nullptr;
     int idx = 0;
     if (!pImpl->locate(path, vec, idx)) return path;
@@ -187,6 +198,7 @@ BookmarkPath BookmarkManager::moveBookmarkDown(const BookmarkPath& path) {
 }
 
 BookmarkPath BookmarkManager::indentBookmark(const BookmarkPath& path) {
+    pImpl->dirty = true;
     std::vector<std::shared_ptr<BookmarkNode>>* vec = nullptr;
     int idx = 0;
     if (!pImpl->locate(path, vec, idx) || idx == 0) return path;
@@ -203,6 +215,7 @@ BookmarkPath BookmarkManager::indentBookmark(const BookmarkPath& path) {
 }
 
 BookmarkPath BookmarkManager::outdentBookmark(const BookmarkPath& path) {
+    pImpl->dirty = true;
     if (path.size() < 2) return path;  // Already at root
 
     std::vector<std::shared_ptr<BookmarkNode>>* vec = nullptr;
@@ -236,6 +249,13 @@ BookmarkPath BookmarkManager::outdentBookmark(const BookmarkPath& path) {
 
 void BookmarkManager::commit(Document* doc) {
     if (!doc) return;
+    // GitHub #501: File > Save and Save As call this on EVERY save. Writing an
+    // unchanged outline still rebuilt /Outlines and forced a full rewrite, so
+    // no save from the UI ever took the incremental route - and a full rewrite
+    // of a signed document breaks its signatures without the signed-rewrite
+    // guard (which keys on needsFullGc) ever seeing it. Nothing edited,
+    // nothing written.
+    if (!pImpl->dirty) return;
     // Committing the outline rebuilds /Outlines, orphaning the previous tree;
     // force a full-rewrite save (pipeline b2e47d91, Tier 1).
     doc->markRequiresFullRewrite();
@@ -262,6 +282,11 @@ void BookmarkManager::commit(Document* doc) {
 
         fz_drop_outline_iterator(ctx, iter);
     });
+    pImpl->dirty = false;
+}
+
+bool BookmarkManager::hasUncommittedChanges() const {
+    return pImpl->dirty;
 }
 
 std::shared_ptr<BookmarkNode> BookmarkManager::nodeAt(const BookmarkPath& path) const {

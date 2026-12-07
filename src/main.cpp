@@ -11,6 +11,7 @@
 #include "app/LogHandler.h"
 #include "app/LoggingPreferences.h"
 #include "app/CrashHandler.h"
+#include "app/PdfeApplication.h"
 #include "app/ProcessMitigations.h"
 #include "app/Translations.h"
 #include "app/SingleInstanceGuard.h"
@@ -53,7 +54,12 @@ int main(int argc, char* argv[])
         QApplication::setAttribute(Qt::AA_DontUseNativeDialogs, true);
     }
 
-    QApplication app(argc, argv);
+    // GitHub #482: PdfeApplication::notify contains PdfeExceptions that escape
+    // an event handler (report, keep running) instead of letting them reach
+    // std::terminate and close the application with the user's work.
+    pdfe::app::PdfeApplication app(argc, argv);
+    pdfe::app::PdfeApplication::setContainedExceptionReporter(
+        pdfe::app::PdfeApplication::statusBarReporter());
     QApplication::setApplicationName("PDFE");
     // Derived from project(pdfe VERSION ...) via the PDFE_VERSION_STRING compile
     // definition (src/app/CMakeLists.txt sets it from ${PROJECT_VERSION}), the

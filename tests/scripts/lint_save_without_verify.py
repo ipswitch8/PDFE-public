@@ -489,8 +489,12 @@ def find_mutations(file: Path, lines: list[str],
         stripped = line.strip()
         if stripped.startswith("//") or stripped.startswith("*"):
             continue
+        # Match on the line with string and char literals blanked: a call
+        # spelled inside a literal (a table of names a source-reading test
+        # searches for, say) is text, not a save.
+        code = _strip_noise(line)
         for pat in MUTATION_PATTERNS:
-            m = pat.search(line)
+            m = pat.search(code)
             if m:
                 span = span_by_line.get(ln_idx)
                 if span is None:

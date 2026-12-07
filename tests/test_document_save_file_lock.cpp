@@ -20,15 +20,15 @@
 //   * a held display list (exactly what an in-flight TileRenderer worker owns)
 //     does NOT keep the source locked — the save succeeds; and
 //   * a held Page (fz_load_page → fz_keep_document, e.g. MainWindow's toolPage_
-//     / commandPages_) DOES keep it locked — the save throws; dropping the Page
-//     first lets the save succeed.
+//     / commandPages_) HISTORICALLY kept it locked on Windows — the save threw.
 //
-// So the render-lifetime framing of B-1 is refuted: tile workers are save-safe.
-// The real locker is a live Page. Guarding that on the ordinary File>Save path
-// is a separate, non-trivial design item (commandPages_ accumulates Page refs
-// that undo commands also reference, so they cannot simply be dropped before an
-// ordinary save the way the irreversible redaction path drops them) and is
-// tracked in tests/docs/journey-soak-phase3-findings.md.
+// GitHub #477 changed the second half: Document now opens its file through a
+// FILE_SHARE_DELETE stream (openDocumentShareDelete, src/core/Document.cpp), so
+// a held Page no longer blocks the atomic replace on Windows either. Both
+// platforms now share one contract, pinned below for each: a full-rewrite save
+// under a held Page SUCCEEDS, genuinely replaces the file at the path, and the
+// held Page keeps reading the superseded bytes it already has open. The
+// render-lifetime framing of B-1 stays refuted: tile workers were always safe.
 
 #include <gtest/gtest.h>
 #include "core/Document.h"
@@ -39,7 +39,15 @@
 #include <memory>
 #include <system_error>
 
-#ifndef _WIN32
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>  // GitHub #477: file-index + share-delete probes
+#else
 #include <sys/stat.h>
 #endif
 
@@ -134,37 +142,85 @@ TEST_F(DocumentSaveFileLockTest, HeldDisplayListDoesNotLockSave) {
 }
 
 #ifdef _WIN32
-// A held Page (fz_load_page → fz_keep_document) IS a file-lock holder: the
-// source handle stays open, remove() fails all its retries, and save() throws.
-// This is the true mechanism behind the redaction path's Page-holder drop.
+// GitHub #477 — the Windows half of the shared contract. The document's file
+// is opened through a FILE_SHARE_DELETE stream (openDocumentShareDelete), so a
+// held Page no longer blocks the atomic replace: the save SUCCEEDS, the path
+// holds the newly written document (a NEW file, proven by the volume file
+// index changing), and the held Page stays usable because it reads the
+// superseded file it already has open — the POSIX inode semantics the save
+// path was designed around. Before GitHub #477 this test pinned the opposite
+// (EXPECT_ANY_THROW): the CRT-opened MuPDF stream had no FILE_SHARE_DELETE,
+// so the GUI's File > Save failed "Access is denied" whenever any canvas,
+// tool or panel still held a Page.
 TEST_F(DocumentSaveFileLockTest, HeldPageLocksFullRewriteSave) {
     auto ctx = std::make_shared<pdfe::core::MuPdfContext>();
     auto doc = pdfe::core::Document::open(ctx, tempPdf);
     ASSERT_NE(doc, nullptr);
     doc->markRequiresFullRewrite();
 
-    // Hold a Page across the save. The Page keeps the *old* fz_document alive
-    // via fz_keep_document, so it is safe to drop after the throw (it owns a
-    // still-live document, distinct from the one save() reopened).
+    // The identity of the file currently at the path (volume + file index —
+    // the NTFS analogue of an inode number).
+    auto fileIndexAt = [](const std::filesystem::path& p,
+                          BY_HANDLE_FILE_INFORMATION& out) -> bool {
+        HANDLE h = ::CreateFileW(p.native().c_str(), 0,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE
+                                     | FILE_SHARE_DELETE,
+                                 nullptr, OPEN_EXISTING,
+                                 FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return false;
+        const bool ok = ::GetFileInformationByHandle(h, &out) != FALSE;
+        ::CloseHandle(h);
+        return ok;
+    };
+    BY_HANDLE_FILE_INFORMATION before{};
+    ASSERT_TRUE(fileIndexAt(tempPdf, before));
+
     std::unique_ptr<pdfe::core::Page> page = doc->page(0);
     ASSERT_NE(page, nullptr);
 
-    EXPECT_ANY_THROW(doc->save(tempPdf))
-        << "a live Page must lock a full-rewrite save (fz_keep_document keeps "
-           "the source handle open, so remove() of the original fails)";
+    EXPECT_NO_THROW(doc->save(tempPdf))
+        << "with the GitHub #477 share-delete stream a held Page must not "
+           "block a full-rewrite save";
 
-    page.reset();  // safe: drops the old document the Page kept alive
+    // The save really published a NEW file (not a quiet no-op).
+    BY_HANDLE_FILE_INFORMATION after{};
+    ASSERT_TRUE(fileIndexAt(tempPdf, after));
+    EXPECT_FALSE(after.nFileIndexHigh == before.nFileIndexHigh
+                 && after.nFileIndexLow == before.nFileIndexLow)
+        << "the full-rewrite save did not replace the file at the path";
 
-    // The refusal must be a refusal, not a partial write: the original is still
-    // the readable 3-page document it was before the locked save (GitHub #163).
-    {
-        auto verifyCtx = std::make_shared<pdfe::core::MuPdfContext>();
-        auto reopened = pdfe::core::Document::open(verifyCtx, tempPdf);
-        ASSERT_NE(reopened, nullptr)
-            << "the locked save left the original unreadable — it half-wrote "
-               "before throwing";
-        EXPECT_EQ(reopened->pageCount(), 3);
-    }
+    // The held Page still works: it reads the superseded file it kept open.
+    EXPECT_FALSE(page->boundingBox().isEmpty())
+        << "the Page held across the save no longer reads its document";
+    page.reset();
+
+    auto verifyCtx = std::make_shared<pdfe::core::MuPdfContext>();
+    auto reopened = pdfe::core::Document::open(verifyCtx, tempPdf);
+    ASSERT_NE(reopened, nullptr) << "the saved file does not re-open";
+    EXPECT_EQ(reopened->pageCount(), 3);
+}
+
+// GitHub #477, the mechanism itself: the handle the open document holds on its
+// own file must grant FILE_SHARE_DELETE. Probed directly — an unrelated opener
+// asking for DELETE access succeeds only if EVERY existing handle on the file
+// shares delete. This catches a regression of the stream-open mode even if a
+// save-path workaround were to mask the symptom the test above pins.
+TEST_F(DocumentSaveFileLockTest, DocumentOpenGrantsShareDelete) {
+    auto ctx = std::make_shared<pdfe::core::MuPdfContext>();
+    auto doc = pdfe::core::Document::open(ctx, tempPdf);
+    ASSERT_NE(doc, nullptr);
+
+    HANDLE h = ::CreateFileW(tempPdf.native().c_str(), DELETE,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE
+                                 | FILE_SHARE_DELETE,
+                             nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
+                             nullptr);
+    const DWORD err = ::GetLastError();
+    EXPECT_NE(h, INVALID_HANDLE_VALUE)
+        << "a DELETE-access open of the document's file was refused (Win32 "
+           "error " << err << ") — some handle on the open document lacks "
+           "FILE_SHARE_DELETE, which is exactly the GitHub #477 defect";
+    if (h != INVALID_HANDLE_VALUE) ::CloseHandle(h);
 }
 #else
 // GitHub #387 -- the POSIX half of the same contract. POSIX has no mandatory

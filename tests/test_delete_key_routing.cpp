@@ -30,6 +30,15 @@
 //                               deletePageAction trigger count (QSignalSpy) and
 //                               what was actually deleted.
 //
+// The three tests about a FORM TEXT FIELD (ClaimedWhileAFormFieldIsSelectedOr
+// Typed, DelRemovesTheSelectedFormFieldNotAPage, DelForwardDeletesOneCharacter
+// WhileTypingInAFormField) click the field and type with tests/helpers/
+// real_keyboard.h (DCA 0134): a real mouse click delivered to the top-level
+// QWindow at the field's position, the canvas asserted to hold the focus, and
+// keys (text, Esc, Home, Del) delivered to the same QWindow. The image,
+// annotation, text-edit and panel tests are unchanged: they put the focus on
+// their widget with setFocus and address Del to it with QTest::keyClick.
+//
 // A modal watcher answers every QMessageBox (No by default) so a regression --
 // the page shortcut firing -- fails on the assertions instead of hanging on
 // onDeletePages's confirmation box.
@@ -56,6 +65,8 @@
 #include "ui/PagePanel.h"
 #include "ui/PdfCanvas.h"
 #include "ui/TestDialogSeam.h"
+
+#include "helpers/real_keyboard.h"   // the form-field tests click and type with it (DCA 0134)
 
 #include <QAction>
 #include <QApplication>
@@ -93,6 +104,7 @@ using pdfe::forms::FormManager;
 using pdfe::forms::FormTool;
 using pdfe::ui::MainWindow;
 using pdfe::ui::PdfCanvas;
+namespace realkb = pdfe::test::realkb;
 
 namespace {
 
@@ -436,13 +448,31 @@ protected:
         }
         auto page = doc_->page(0);
         const QPointF centre = mgr.getFormField(page.get(), widgetIndex).rect.center();
-        QMouseEvent press(QEvent::MouseButtonPress, QPointF(0, 0), QPointF(0, 0),
-                          Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
-        tool->onMousePress(&press, 0, centre);
-        QMouseEvent release(QEvent::MouseButtonRelease, QPointF(0, 0), QPointF(0, 0),
-                            Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
-        tool->onMouseRelease(&release, 0, centre);
+        page.reset();
+        // DCA 0134: a real mouse click on the field, delivered to the
+        // top-level QWindow at the field's own position on the canvas, which
+        // must leave the canvas with the keyboard focus. (This used to call
+        // FormTool::onMousePress directly, and the tests then gave the canvas
+        // focus with setFocus and addressed their keys to the canvas widget.)
+        if (!windowActive_) {
+            ADD_FAILURE() << "QTest::qWaitForWindowActive failed";
+            return nullptr;
+        }
+        const QPoint at = canvas_
+                              ->canvasRectFromPdf(0, QRectF(centre.x(), centre.y(), 1.0, 1.0))
+                              .center()
+                              .toPoint();
+        const auto clicked = realkb::clickAt(canvas_, at);
         settle();
+        if (!clicked) {
+            ADD_FAILURE() << clicked.message();
+            return nullptr;
+        }
+        const auto focused = realkb::focusIsOn(mw_.get(), canvas_);
+        if (!focused) {
+            ADD_FAILURE() << focused.message();
+            return nullptr;
+        }
         if (tool->selectedFieldIndex() != widgetIndex || !tool->isEditingField()) {
             ADD_FAILURE() << "the press did not select and start editing the field";
             return nullptr;
@@ -540,8 +570,8 @@ TEST_F(DeleteKeyShortcutOverride, ClaimedWhileAFormFieldIsSelectedOrTyped)
     auto* tool = pressNewTextField(idx);
     ASSERT_NE(tool, nullptr);
     EXPECT_TRUE(overrideAccepted(Qt::Key_Delete)) << "typing into the field";
-    QKeyEvent esc(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
-    tool->onKeyPress(&esc);
+    ASSERT_TRUE(realkb::pressKey(mw_.get(), canvas_, Qt::Key_Escape));   // a real Esc
+    settle();
     ASSERT_FALSE(tool->isEditingField());
     ASSERT_EQ(tool->selectedFieldIndex(), idx);
     EXPECT_TRUE(overrideAccepted(Qt::Key_Delete)) << "field selected, not editing";
@@ -632,13 +662,15 @@ TEST_F(DeleteKeyEndToEnd, DelRemovesTheSelectedFormFieldNotAPage)
     ASSERT_NE(tool, nullptr);
     // Escape leaves the field selected but no longer typed into (the
     // "selected, not editing" state the field-delete branch is for).
-    QKeyEvent esc(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
-    tool->onKeyPress(&esc);
+    // DCA 0134: Esc and Del are real keys to the window; the click in
+    // pressNewTextField gave the canvas the focus.
+    ASSERT_TRUE(realkb::pressKey(mw_.get(), canvas_, Qt::Key_Escape));
+    settle();
     ASSERT_FALSE(tool->isEditingField());
     ASSERT_EQ(tool->selectedFieldIndex(), idx);
-    ASSERT_NO_FATAL_FAILURE(focusCanvas());
 
-    pressDelete(canvas_);
+    ASSERT_TRUE(realkb::pressKey(mw_.get(), canvas_, Qt::Key_Delete));
+    settle();
 
     expectPagesUntouched();
     EXPECT_LT(fieldIndex(), 0) << "Del did not remove the selected form field";
@@ -649,15 +681,17 @@ TEST_F(DeleteKeyEndToEnd, DelForwardDeletesOneCharacterWhileTypingInAFormField)
     int idx = -1;
     auto* tool = pressNewTextField(idx);
     ASSERT_NE(tool, nullptr);
-    ASSERT_NO_FATAL_FAILURE(focusCanvas());
-    QTest::keyClicks(canvas_, QStringLiteral("abc"));
+    // DCA 0134: typed with the real keyboard path (keys to the top-level
+    // QWindow; the click in pressNewTextField gave the canvas the focus).
+    ASSERT_TRUE(realkb::typeText(mw_.get(), canvas_, QStringLiteral("abc")));
     settle();
     ASSERT_EQ(tool->editBufferForTesting(), "abc") << "typing did not reach the field";
-    QTest::keyClick(canvas_, Qt::Key_Home);
+    ASSERT_TRUE(realkb::pressKey(mw_.get(), canvas_, Qt::Key_Home));
     settle();
     ASSERT_EQ(tool->cursorPositionForTesting(), 0);
 
-    pressDelete(canvas_);
+    ASSERT_TRUE(realkb::pressKey(mw_.get(), canvas_, Qt::Key_Delete));
+    settle();
 
     expectPagesUntouched();
     EXPECT_TRUE(tool->isEditingField()) << "Del ended the field edit";

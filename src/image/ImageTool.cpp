@@ -364,6 +364,14 @@ int ImageTool::pageIndex() const {
     return impl_->page_ ? impl_->page_->index() : -1;
 }
 
+const pdfe::core::Page* ImageTool::pageForTesting() const {
+    return impl_->page_;
+}
+
+const pdfe::core::Document* ImageTool::documentForTesting() const {
+    return impl_->doc_;
+}
+
 void ImageTool::clearPage() {
     impl_->page_ = nullptr;
     impl_->doc_ = nullptr;

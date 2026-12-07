@@ -44,6 +44,21 @@ The Linux release formats are compressed too, so they are opened the same way
 
 xz, gzip and bzip2 come from the standard library. zstd uses the `zstd` tool
 or 7-Zip. An unknown compressor or a missing tool is PAYLOAD-NOT-SCANNED.
+
+Once a Linux package's payload has been opened, the raw-byte scan covers only
+the parts of the file that are NOT a compressed stream:
+  - the AppImage's ELF runtime;
+  - the .rpm lead and headers;
+  - the .deb ar headers and its small uncompressed members.
+The compressed streams are scanned decompressed instead. Their raw bytes are
+entropy-coded, so a needle can't appear in them as text. A short needle token
+can still turn up there by chance, though. The v0.5.6 .rpm's xz payload
+held, at one fixed offset, a 4-character token equal to one needle, with
+about a 1-in-6 chance per package of that size. Any plaintext a compressor
+does keep (a gzip stored block, an uncompressed tar) is in the decompressed
+payload, which is scanned. If the payload can't be opened, the whole file is
+still scanned raw AND the asset is PAYLOAD-NOT-SCANNED, so nothing gets past
+on a raw-only pass.
 Symlinks are scanned as their target text and never followed, so a link in a
 package can't make the scan read a file from the scanning machine.
 
@@ -210,8 +225,9 @@ def download_complete(expected, got):
 
 
 def workflow_shape_ok(text):
-    """release-asset-hygiene.yml still fires on publish/edit and runs this
-    guard against the release.
+    """release-asset-hygiene.yml still fires on publish/edit, runs this guard
+    against the release, and -- on a Windows runner -- does not launch the scan
+    through `bash`.
 
     This is the ratchet the claim-check gate demanded: deleting that workflow
     file -- or stripping its `release:` trigger -- used to fail NOTHING, which
@@ -219,6 +235,16 @@ def workflow_shape_ok(text):
     (the signed installer reached its release page unscanned). The guard's own
     --self-test runs in fast-checks.yml on every push, so wiring the check
     here means the deletion now reddens the next push.
+
+    GitHub #471 extension: the job runs on a self-hosted Windows runner, where
+    `shell: bash` resolves to C:\\Windows\\system32\\bash.EXE (the WSL launcher,
+    no distro) and the step dies before Python starts -- 34/34 historical runs
+    failed exactly this way. The fix sets `shell: pwsh`. But this workflow fires
+    only on `release:` events, so a revert to `shell: bash` would stay invisible
+    until the next real release, re-opening the hole. So: whenever the scan job
+    runs on a Windows runner, require an explicit `shell: pwsh` and forbid any
+    `shell: bash` step. (A future move to a Linux runner, where bash is real, is
+    left free -- the constraint is conditional on a Windows runner.)
     """
     if not text:
         return False
@@ -227,7 +253,16 @@ def workflow_shape_ok(text):
         text, re.M)
     runs_this_guard = "check_release_asset_hygiene.py" in text and \
         "--release" in text
-    return bool(has_release_trigger and runs_this_guard)
+    if not (has_release_trigger and runs_this_guard):
+        return False
+    # Windows-runner shell invariant (GitHub #471).
+    runs_on_windows = re.search(r"^\s*runs-on:.*\bWindows\b", text, re.M)
+    if runs_on_windows:
+        has_bash_step = re.search(r"^\s*shell:\s*bash\s*$", text, re.M)
+        has_pwsh_step = re.search(r"^\s*shell:\s*pwsh\s*$", text, re.M)
+        if has_bash_step or not has_pwsh_step:
+            return False
+    return True
 
 
 def source_file_installed(cmake_text):
@@ -421,6 +456,51 @@ def _rpm_header(data, pos):
     return tags, end
 
 
+def _rpm_payload_start(data):
+    """Offset of the compressed payload: the end of the main header."""
+    if data[:4] != b"\xed\xab\xee\xdb" or len(data) < 96:
+        raise PayloadError("not an rpm (bad lead)")
+    try:
+        _sig, end = _rpm_header(data, 96)
+        end += (8 - end % 8) % 8
+        _hdr, end = _rpm_header(data, end)
+    except (struct.error, IndexError) as exc:
+        raise PayloadError("truncated or corrupt rpm header: %s" % exc)
+    return end
+
+
+def raw_scan_spans(raw, ext):
+    """[(start, end)] byte ranges of an OPENED Linux package that are not a
+    compressed stream, so they get the raw scan as they are. The compressed
+    streams are left out because their members are scanned decompressed.
+
+    Only call this after the payload has been extracted. On extraction
+    failure the caller scans the whole file raw, as before."""
+    if ext == ".rpm":
+        return [(0, _rpm_payload_start(raw))]
+    if ext == ".appimage":
+        off = appimage_squashfs_offset(raw[:4096])
+        if off is None or raw[off:off + 4] != b"hsqs":
+            raise PayloadError("no squashfs image after the ELF runtime")
+        # Anything appended after the image is in neither the runtime nor the
+        # extracted tree, so it keeps the raw scan. The squashfs superblock
+        # records the image length (bytes_used, offset 40).
+        used = struct.unpack_from("<Q", raw, off + 40)[0]
+        spans = [(0, off)]
+        if off + used < len(raw):
+            spans.append((off + used, len(raw)))
+        return spans
+    if ext == ".deb":
+        spans, pos = [(0, 8)], 8
+        for name, body in ar_members(raw):
+            spans.append((pos, pos + 60))
+            if not name.startswith(("control.tar", "data.tar")):
+                spans.append((pos + 60, pos + 60 + len(body)))
+            pos += 60 + len(body) + (len(body) & 1)
+        return spans
+    raise ValueError("raw_scan_spans: not a Linux package extension: %s" % ext)
+
+
 def rpm_members(data):
     """Every file in an .rpm: the compressed cpio payload, walked in memory."""
     if data[:4] != b"\xed\xab\xee\xdb" or len(data) < 96:
@@ -589,24 +669,41 @@ def scan_asset(path, label, needles, m, hits, extraction_failures):
         extraction_failures.append((label, "unreadable: %s" % exc))
         return 0
     count = 1
-    hits.extend(scan_bytes(raw, label + " (raw)", needles, m.scan_text))
     ext = os.path.splitext(path)[1].lower()
     if ext in LINUX_EXT:
+        # Open the payload first. Only after it is open can the raw scan
+        # leave out the compressed streams; see "HOW IT SCANS".
+        def raw_whole():
+            hits.extend(scan_bytes(raw, label + " (raw)", needles,
+                                   m.scan_text))
+
+        def raw_outside_streams():
+            for start, end in raw_scan_spans(raw, ext):
+                hits.extend(scan_bytes(raw[start:end], label + " (raw)",
+                                       needles, m.scan_text))
         try:
             if ext == ".appimage":
-                return count + scan_appimage(raw, label, needles, m, hits)
+                payload_hits = []
+                n = scan_appimage(raw, label, needles, m, payload_hits)
+                raw_outside_streams()
+                hits.extend(payload_hits)
+                return count + n
             members = deb_members(raw) if ext == ".deb" else rpm_members(raw)
         except PayloadError as exc:
+            raw_whole()
             extraction_failures.append((label, str(exc)))
             return count
         if not members:
+            raw_whole()
             extraction_failures.append((label, "0 files in the payload"))
             return count
+        raw_outside_streams()
         print("   extracted %d payload file(s) from %s" % (len(members), label))
         for name, body in members:
             hits.extend(scan_bytes(body, label + "/payload/" + name, needles,
                                    m.scan_text))
         return count + len(members)
+    hits.extend(scan_bytes(raw, label + " (raw)", needles, m.scan_text))
     if ext in EXTRACT_EXT:
         sz = _seven_z()
         if not sz:
@@ -727,6 +824,20 @@ def self_test():
     case("a workflow that no longer runs this guard is rejected",
          not workflow_shape_ok(
              "on:\n  release:\n    types: [published, edited]\njobs: {}\n"))
+    # GitHub #471: a Windows-runner scan step launched through bash (the WSL
+    # launcher) must be rejected, and the pwsh form accepted.
+    _wf_win = ("on:\n  release:\n    types: [published, edited]\n"
+               "jobs:\n  scan:\n    runs-on: [self-hosted, Windows, X64]\n"
+               "    steps:\n      - name: scan\n        shell: {sh}\n"
+               "        run: python tools/gate/check_release_asset_hygiene.py "
+               "--release \"$TAG\"\n")
+    case("a Windows-runner scan step using shell: bash is rejected (GitHub #471)",
+         not workflow_shape_ok(_wf_win.format(sh="bash")))
+    case("a Windows-runner scan step using shell: pwsh is accepted (GitHub #471)",
+         workflow_shape_ok(_wf_win.format(sh="pwsh")))
+    case("a Linux-runner scan step using shell: bash is still accepted",
+         workflow_shape_ok(_wf_win.replace("Windows", "Linux")
+                           .format(sh="bash")))
     try:
         cmake_text = io.open(os.path.join(repo_root, "CMakeLists.txt"),
                              encoding="utf-8").read()

@@ -224,4 +224,27 @@ struct FormFieldData {
     int widgetIndex = -1;                        // Index in page's widget list
 };
 
+/// DCA 0134. Text the user has typed for a field that is not yet the field's
+/// stored value: an edit in progress in the Form Tool, or uncommitted text in
+/// the Form Properties panel's value box. Read without ending or committing
+/// the edit; a recovery snapshot has to carry it.
+struct FormPendingEdit {
+    int pageIndex = -1;
+    int widgetIndex = -1;                        // Index in that page's widget list
+    std::string text;
+};
+
+/// DCA 0134. Which text field an edit was on, taken when the host commits the
+/// edit ahead of writing the document (FormTool::commitEditForSave), so the
+/// same edit can be reopened afterwards (FormTool::resumeEdit). A save
+/// rebuilds the document's Page objects and with them the tool's page and
+/// selection, so the session is held by the host across the save.
+struct FormEditSession {
+    int pageIndex = -1;
+    int widgetIndex = -1;          ///< index into that page's widget list
+    std::string fieldName;         ///< checked on resume: the index must still name this field
+    std::string text;              ///< the edit buffer as it was committed
+    int cursorPosition = 0;        ///< byte offset into @ref text
+};
+
 } // namespace pdfe::forms

@@ -13,6 +13,7 @@ target_include_directories(pdfe_redaction PUBLIC
 target_link_libraries(pdfe_redaction PUBLIC
     pdfe_core
     pdfe_annotations
+    pdfe_image  # GitHub #456: placement::scanPage
     Qt6::Widgets
 )
 

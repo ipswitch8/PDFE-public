@@ -1,0 +1,24 @@
+# Known reds — Windows full GoogleTest suite (pdfe_tests.exe, Debug, sharded).
+#
+# Tests listed here fail on every Windows full-suite run for documented,
+# pre-existing reasons, each tracked by an open GitHub issue. The pipeline gate
+# hooks accept a failure ONLY if it is listed here AND the entry was committed
+# before the pipeline started; any other failure keeps the evidence red.
+#
+# Adding a line is the repository owner's decision, never a session's. Remove a
+# line when its issue is fixed. Format: one Suite.test per line; '#' comments.
+#
+# Baseline established 2026-12-06 from the win-bugs-ci-2026-12 full regression
+# (7532 tests, 16 shards, exactly these 6 failures).
+
+# GitHub #368 — static-analysis tests read a stale ASan compile_commands.json
+FzTryRaiiBoundary.NoRepairedFileThrowsACxxExceptionAcrossTheBoundary
+FzTryRaiiBoundary.ScrubDocumentScopedSurfacesKeepsItsLocalsOutsideFzTry
+FzTryRaiiBoundary.TheRepairedLocalsStayOutsideTheirGuardedRegions
+
+# GitHub #461 — OCR font-selection expectations
+RegionReconstructorTest.AnalyzeMatchesFont
+FontScriptIntegrationTest.OcrRegion_SelectsCoveringFont_NoPenalty
+
+# GitHub #330 — canvas-height invariant on a logical-DPI change (RDP/high-DPI)
+DpiChangeRelayoutTest.ScreenDpiChangeIsDeliveredAndLeavesLayoutIntact

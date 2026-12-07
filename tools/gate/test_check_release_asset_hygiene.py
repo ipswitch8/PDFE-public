@@ -437,3 +437,123 @@ def test_the_control_refuses_when_the_inventory_does_not_know_the_login(
     assert rah.run_controls(csr, NEEDLES) is False
     monkeypatch.setattr(rah, "live_identity_probe", probe_for("zzsynth-host"))
     assert rah.run_controls(csr, NEEDLES) is True
+
+
+# --- raw scan of an opened package leaves out its compressed streams ---------
+#
+# Found on the v0.5.6 .rpm. Its xz payload held, by chance and at one fixed
+# offset, a 4-character token equal to one needle. Every decompressed file in
+# it was clean. These tests use payloads stored WITHOUT compression ("none"
+# for the rpm, a bare data.tar for the deb). The needle is then really
+# present in the raw stream bytes, so "the raw scan did not report it" means
+# the stream was left out, not that it held nothing.
+
+def _uncompressed_tar(files):
+    import io as _io
+    import tarfile
+    buf = _io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tf:
+        for name, body in files:
+            ti = tarfile.TarInfo(name)
+            ti.size = len(body)
+            tf.addfile(ti, _io.BytesIO(body))
+    return buf.getvalue()
+
+
+def _scan(tmp_path, name, data):
+    p = tmp_path / name
+    p.write_bytes(data)
+    hits, failures = [], []
+    n = rah.scan_asset(str(p), name, NEEDLES, csr, hits, failures)
+    return hits, failures, n
+
+
+def test_rpm_raw_spans_are_the_lead_and_headers_only():
+    import stat as _st
+    cpio = _cpio([("./opt/a.so", _st.S_IFREG | 0o644, b"zzsynth host")])
+    rpm = _rpm(cpio, "none")
+    (start, end), = rah.raw_scan_spans(rpm, ".rpm")
+    assert start == 0 and rpm[end:] == cpio
+
+
+def test_an_opened_rpm_reports_a_payload_needle_once_under_the_payload(tmp_path):
+    import stat as _st
+    cpio = _cpio([("./opt/a.so", _st.S_IFREG | 0o644, b"x zzsynth host y")])
+    rpm = _rpm(cpio, "none")
+    assert b"zzsynth host" in rpm          # really in the raw stream bytes
+    hits, failures, _n = _scan(tmp_path, "t.rpm", rpm)
+    assert failures == []
+    assert hits == [("t.rpm/payload/./opt/a.so [latin-1]", "syn")]
+
+
+def test_a_needle_in_an_rpm_header_is_still_found_by_the_raw_scan(tmp_path):
+    import lzma
+    import stat as _st
+    lead = b"\xed\xab\xee\xdb" + b"\0" * 92
+    sig = _rpm_header([(1000, "s")])
+    sig += b"\0" * ((8 - (len(lead) + len(sig)) % 8) % 8)
+    hdr = _rpm_header([(1124, "cpio"), (1125, "xz"),
+                       (1007, "build zzsynth host")])   # BUILDHOST
+    cpio = _cpio([("./opt/a.so", _st.S_IFREG | 0o644, b"clean")])
+    hits, failures, _n = _scan(tmp_path, "h.rpm",
+                               lead + sig + hdr + lzma.compress(cpio))
+    assert failures == []
+    assert hits == [("h.rpm (raw) [latin-1]", "syn")]
+
+
+def test_an_rpm_whose_payload_will_not_open_is_still_scanned_whole(tmp_path):
+    rpm = _rpm(b"\xfd7zXZ\x00 zzsynth host garbage", "xz")
+    hits, failures, _n = _scan(tmp_path, "c.rpm", rpm)
+    assert [f[0] for f in failures] == ["c.rpm"]          # PAYLOAD-NOT-SCANNED
+    assert hits == [("c.rpm (raw) [latin-1]", "syn")]     # and the raw hit
+
+
+def test_an_opened_deb_reports_a_data_needle_once_under_the_payload(tmp_path):
+    deb = _ar([("debian-binary", b"2.0\n"),
+               ("control.tar", _uncompressed_tar([("./control", b"P: t\n")])),
+               ("data.tar", _uncompressed_tar(
+                   [("./opt/lib.so", b"x zzsynth host y")]))])
+    assert b"zzsynth host" in deb
+    hits, failures, _n = _scan(tmp_path, "t.deb", deb)
+    assert failures == []
+    assert hits == [("t.deb/payload/data.tar/./opt/lib.so [latin-1]", "syn")]
+
+
+def test_a_needle_in_a_small_deb_member_is_still_found_raw(tmp_path):
+    deb = _ar([("debian-binary", b"2.0 zzsynth host\n"),
+               ("control.tar.xz", _tar_xz([("./control", b"P: t\n")])),
+               ("data.tar.xz", _tar_xz([("./opt/lib.so", b"clean")]))])
+    hits, failures, _n = _scan(tmp_path, "s.deb", deb)
+    assert failures == []
+    raw_hits = [h for h in hits if " (raw) " in h[0]]
+    assert raw_hits == [("s.deb (raw) [latin-1]", "syn")]
+
+
+def test_deb_raw_spans_cover_every_byte_outside_the_tar_streams():
+    ctl = _tar_xz([("./control", b"P: t\n")])
+    dat = _tar_xz([("./opt/lib.so", b"x")])
+    deb = _ar([("debian-binary", b"2.0\n"), ("control.tar.xz", ctl),
+               ("data.tar.xz", dat)])
+    covered = sum(e - s for s, e in rah.raw_scan_spans(deb, ".deb"))
+    pad = (len(ctl) & 1) + (len(dat) & 1)
+    assert covered == len(deb) - len(ctl) - len(dat) - pad
+
+
+def test_appimage_raw_span_is_the_elf_runtime():
+    import struct
+    head = bytearray(64)
+    head[:6] = b"\x7fELF\x02\x01"
+    struct.pack_into("<Q", head, 0x28, 1000)
+    struct.pack_into("<HH", head, 0x3A, 64, 3)
+    off = 1000 + 64 * 3
+    sb = bytearray(96)
+    sb[:4] = b"hsqs"
+    struct.pack_into("<Q", sb, 40, 500)        # bytes_used: the image length
+    image = bytes(sb) + bytes(500 - len(sb))
+    raw = bytes(head) + bytes(off - 64) + image
+    assert rah.raw_scan_spans(raw, ".appimage") == [(0, off)]
+    # bytes appended after the image are in neither the runtime nor the
+    # extracted tree, so they keep the raw scan
+    tail = b"appended zzsynth host"
+    assert rah.raw_scan_spans(raw + tail, ".appimage") == [
+        (0, off), (off + 500, off + 500 + len(tail))]

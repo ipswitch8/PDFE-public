@@ -115,6 +115,9 @@ AutosaveManager::AutosaveManager(Document* doc,
     // construction, so "changed since we started tracking" is exact and a
     // freshly-opened (or freshly-saved) document does not spuriously autosave.
     lastAutosaveContentVersion_ = doc_ ? doc_->contentVersion() : 0;
+    if (doc_) {
+        docAlive_ = doc_->lifetimeSentinel();
+    }
 }
 
 AutosaveManager::~AutosaveManager() {
@@ -128,8 +131,34 @@ void AutosaveManager::setSourcePath(std::filesystem::path sourcePath) {
     sourcePath_ = std::move(sourcePath);
 }
 
+void AutosaveManager::rebindDocument(Document* doc,
+                                     std::filesystem::path sourcePath) {
+    // Repoint FIRST. clearRecovery() below reads the document's content
+    // version, and the document this engine had may already be freed.
+    doc_ = doc;
+    docAlive_.reset();
+    if (doc_) {
+        docAlive_ = doc_->lifetimeSentinel();
+    }
+    sourcePath_ = std::move(sourcePath);
+    // The replacement was just written to disk: drop the old session's
+    // snapshot and take the dirty baseline from the new document.
+    clearRecovery();
+    if (!doc_) {
+        stop();
+    }
+}
+
 void AutosaveManager::setPreSnapshotFlush(std::function<void()> fn) {
     preSnapshotFlush_ = std::move(fn);
+}
+
+void AutosaveManager::setUncommittedEditProbe(std::function<std::string()> fn) {
+    uncommittedEditProbe_ = std::move(fn);
+}
+
+void AutosaveManager::setPostSnapshotRestore(std::function<void()> fn) {
+    postSnapshotRestore_ = std::move(fn);
 }
 
 void AutosaveManager::start(int intervalMs) {
@@ -152,7 +181,10 @@ bool AutosaveManager::hasRecovery() const {
 }
 
 bool AutosaveManager::autosaveNow() {
-    if (!doc_) {
+    // DCA 0132: not `if (!doc_)`. The owner can free the document without
+    // telling this engine (the in-session sign did), and the timer keeps
+    // ticking; a dead document is skipped, never dereferenced.
+    if (!isBoundToLiveDocument()) {
         return false;
     }
 
@@ -166,7 +198,22 @@ bool AutosaveManager::autosaveNow() {
     const uint64_t contentVersion = doc_->contentVersion();
     const bool undoDirty = undo_ && !undo_->isClean();
     const bool contentChanged = contentVersion != lastAutosaveContentVersion_;
-    if (!undoDirty && !contentChanged) {
+
+    // (3) DCA 0134: text typed into an editor that has not committed it. It
+    // is in neither signal above. The token differs from the last snapshot's
+    // when there is new uncommitted text, or when text the snapshot carries
+    // is no longer being typed.
+    std::string editToken;
+    if (uncommittedEditProbe_) {
+        try {
+            editToken = uncommittedEditProbe_();
+        } catch (...) {
+            editToken.clear();
+        }
+    }
+    const bool editChanged = editToken != lastAutosaveEditToken_;
+
+    if (!undoDirty && !contentChanged && !editChanged) {
         return false;
     }
 
@@ -177,7 +224,7 @@ bool AutosaveManager::autosaveNow() {
     // (content version) reliably re-triggers a write.
     const int stackSize = undo_ ? undo_->undoStackSize() : 0;
     if (wroteRecovery_ && stackSize == lastAutosaveStackSize_ &&
-        contentVersion == lastAutosaveContentVersion_) {
+        contentVersion == lastAutosaveContentVersion_ && !editChanged) {
         return false;
     }
 
@@ -191,6 +238,18 @@ bool AutosaveManager::autosaveNow() {
             // best-effort; a flush error must not abort crash-recovery
         }
     }
+
+    // DCA 0134: whatever the flush put into the document only for this
+    // snapshot comes out again on both ways out of this function from here:
+    // after the write, and when the write fails.
+    const auto restoreAfterSnapshot = [this]() {
+        if (!postSnapshotRestore_) return;
+        try {
+            postSnapshotRestore_();
+        } catch (...) {
+            // best-effort, like the flush
+        }
+    };
 
     // Write the recovery PDF copy first, THEN the sidecar. Ordering matters for
     // crash-safety: a sidecar must never point at a missing/partial copy. If
@@ -217,16 +276,23 @@ bool AutosaveManager::autosaveNow() {
     try {
         doc_->writeRecoveryCopy(recoveryFilePath_);
     } catch (const std::exception&) {
+        restoreAfterSnapshot();
         return false;
     } catch (...) {
+        restoreAfterSnapshot();
         return false;
     }
     writeSidecar();
+
+    // Before the baseline is read: the reversal of the flush's snapshot-only
+    // write must be inside the baseline.
+    restoreAfterSnapshot();
 
     lastAutosaveStackSize_ = stackSize;
     // Re-read: the pre-snapshot flush may itself have mutated the document
     // (bumping the version), so the POST-flush version is the new baseline.
     lastAutosaveContentVersion_ = doc_->contentVersion();
+    lastAutosaveEditToken_ = editToken;
     wroteRecovery_ = true;
     return true;
 }
@@ -345,10 +411,13 @@ void AutosaveManager::clearRecovery() {
     std::filesystem::remove(recoveryFilePath_, ec);
     wroteRecovery_ = false;
     lastAutosaveStackSize_ = -1;
+    lastAutosaveEditToken_.clear();
     // Re-baseline the content-version signal to the document's CURRENT (now
     // clean) version, so an autosave after a clean save/close does not re-fire
-    // for content already persisted.
-    lastAutosaveContentVersion_ = doc_ ? doc_->contentVersion() : 0;
+    // for content already persisted. A dead document (DCA 0132) has no
+    // version to read.
+    lastAutosaveContentVersion_ =
+        isBoundToLiveDocument() ? doc_->contentVersion() : 0;
 }
 
 // Diagnostic seam (GitHub #285 cluster G). Appends to the file named by

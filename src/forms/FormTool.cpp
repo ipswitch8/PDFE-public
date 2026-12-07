@@ -1048,7 +1048,24 @@ void FormTool::onMouseRelease(QMouseEvent* event, int pageIndex, QPointF pdfPoin
         // Only create if rectangle is large enough (minimum size)
         if (rect.width() >= 10.0 && rect.height() >= 10.0) {
             if (fieldCreated) {
-                fieldCreated(drawPageIndex_, creationFieldType_, rect);
+                // DCA 0136: a Signature field is the one type that is NOT
+                // sticky (see the note below the sticky-placement comment).
+                // The tool is disarmed BEFORE the host creates the field and
+                // the notification is taken as a copy, so nothing below
+                // fieldCreated() reads a member of this tool: the host is
+                // free to do whatever it likes with the tool in there.
+                const FormFieldType placedType = creationFieldType_;
+                std::function<void()> notifyExit;
+                if (placedType == FormFieldType::Signature) {
+                    creationFieldType_ = FormFieldType::Unknown;
+                    notifyExit = creationModeExited;
+                }
+
+                fieldCreated(drawPageIndex_, placedType, rect);
+
+                if (notifyExit) {
+                    notifyExit();
+                }
 
                 // form-field-bugs phase-9, bug 10 — STICKY placement. The tool
                 // STAYS ARMED after a successful placement (creationFieldType_
@@ -1069,6 +1086,20 @@ void FormTool::onMouseRelease(QMouseEvent* event, int pageIndex, QPointF pdfPoin
                 // select/activate as #369 intended. Leaving placement mode is now
                 // a deliberate user action, never an automatic side effect of
                 // placing one field.
+                //
+                // DCA 0136 — EXCEPT FOR A SIGNATURE FIELD. A user placed one,
+                // clicked it, signed, and then added a second signature field
+                // by accident "because the form tool for signatures was still
+                // selected". A document rarely takes a run of signature
+                // fields, and the next thing a user does with a new one is
+                // click it to sign, so for this one type placing a field
+                // leaves creation mode (above): creationModeExited fires, the
+                // toolbar button comes up, and the tool stays current in
+                // interaction mode, where a click on the new field reaches the
+                // signing flow directly, which is what #369 asked for in the
+                // first place. Another signature field takes one more click
+                // on the toolbar button. Every other type stays sticky. A drag
+                // too small to place a field does not disarm.
             }
         }
     }
@@ -1485,8 +1516,10 @@ void FormTool::selectField(int widgetIndex) {
             tabOrderPosition_ = static_cast<int>(std::distance(tabOrder_.begin(), it));
         }
 
-        if (fieldSelected) {
-            fieldSelected(widgetIndex);
+        // DCA 0133: report the page this tool is bound to along with the
+        // index. Every caller checks page_ before selecting.
+        if (fieldSelected && page_) {
+            fieldSelected(page_->index(), widgetIndex);
         }
     }
 }
@@ -1593,6 +1626,66 @@ void FormTool::commitEdit() {
     // An uncommitted composition is abandoned with the edit; it was never in
     // editBuffer_, so the committed value above cannot contain it.
     preeditText_.clear();
+}
+
+std::optional<FormEditSession> FormTool::commitEditForSave() {
+    if (!isEditing_ || selectedWidget_ < 0 || !page_) return std::nullopt;
+
+    FormEditSession session;
+    session.pageIndex = page_->index();
+    session.widgetIndex = selectedWidget_;
+    session.fieldName = manager_->getFormField(page_, selectedWidget_).fieldName;
+    session.text = editBuffer_;
+    session.cursorPosition = cursorPosition_;
+
+    commitEdit();
+    return session;
+}
+
+bool FormTool::resumeEdit(const FormEditSession& session) {
+    if (!page_ || page_->index() != session.pageIndex || session.widgetIndex < 0) {
+        return false;
+    }
+    FormFieldData fieldData;
+    try {
+        fieldData = manager_->getFormField(page_, session.widgetIndex);
+    } catch (const std::exception&) {
+        return false;   // the page no longer has a widget at that index
+    }
+    if (fieldData.type != FormFieldType::Text || fieldData.isReadOnly ||
+        fieldData.fieldName != session.fieldName) {
+        return false;
+    }
+
+    if (isEditing_) {
+        return false;   // another edit is open; it is not this function's to end
+    }
+    selectField(session.widgetIndex);
+    startEditing(session.widgetIndex);
+    // startEditing() loads the stored value and puts the caret at its end.
+    // When the stored value is the text that was committed (no script
+    // reformatted it), the caret goes back where the user had it.
+    if (editBuffer_ == session.text && session.cursorPosition >= 0 &&
+        session.cursorPosition <= static_cast<int>(editBuffer_.size())) {
+        cursorPosition_ = session.cursorPosition;
+    }
+    return true;
+}
+
+std::optional<FormPendingEdit> FormTool::pendingEdit() const {
+    if (!isEditing_ || selectedWidget_ < 0 || !page_) return std::nullopt;
+    try {
+        if (manager_->getFormField(page_, selectedWidget_).value == editBuffer_) {
+            return std::nullopt;
+        }
+    } catch (const std::exception&) {
+        return std::nullopt;   // stale index: nothing that can be written
+    }
+    FormPendingEdit pending;
+    pending.pageIndex = page_->index();
+    pending.widgetIndex = selectedWidget_;
+    pending.text = editBuffer_;
+    return pending;
 }
 
 void FormTool::commitValueEditForTesting(int widgetIndex, const std::string& newValue) {

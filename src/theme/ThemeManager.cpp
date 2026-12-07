@@ -1,5 +1,6 @@
 #include "ThemeManager.h"
 #include "../app/AppSettings.h"
+#include "../app/SettingsStore.h"
 
 #include <QApplication>
 #include <QSettings>
@@ -180,7 +181,9 @@ QString ThemeManager::persistedThemeString() const
     if (settings_) {
         return settings_->theme();
     }
-    QSettings qs;  // application-level org/app identity
+    // application-level org/app identity, or PDFE_SETTINGS_PATH (DCA 0136)
+    const auto store = pdfe::app::openSettingsStore();
+    QSettings& qs = *store;
     return qs.value(QStringLiteral("Preferences/theme"),
                     QStringLiteral("system")).toString();
 }
@@ -192,7 +195,9 @@ void ThemeManager::persistThemeString(const QString& value)
         settings_->sync();
         return;
     }
-    QSettings qs;  // application-level org/app identity
+    // application-level org/app identity, or PDFE_SETTINGS_PATH (DCA 0136)
+    const auto store = pdfe::app::openSettingsStore();
+    QSettings& qs = *store;
     qs.setValue(QStringLiteral("Preferences/theme"), value);
     qs.sync();
 }

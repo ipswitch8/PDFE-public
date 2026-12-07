@@ -1,33 +1,18 @@
 #include "AppSettings.h"
+#include "SettingsStore.h"
 #include <QByteArray>
 #include <QDir>
 
 namespace pdfe::app {
 
-namespace {
-// Pipeline H phase-3: when this env var is set to a non-empty
-// absolute INI path, AppSettings constructs QSettings against
-// that file (IniFormat) instead of the default Qt-managed
-// per-org/app location. Tests use this for cross-process
-// determinism — each test points two PDFE process launches at
-// the same fresh INI file.
-constexpr const char* kSettingsPathEnv = "PDFE_SETTINGS_PATH";
-}
-
-AppSettings::AppSettings() {
-    const QByteArray envPath = qgetenv(kSettingsPathEnv);
-    if (!envPath.isEmpty()) {
-        // Use IniFormat against the explicit path so all writes
-        // and reads are predictable: a flat text file the test
-        // harness can also inspect/mutate directly.
-        settings_ = std::make_unique<QSettings>(
-            QString::fromLocal8Bit(envPath), QSettings::IniFormat);
-    } else {
-        // Default: Qt picks the location from
-        // QApplication::organizationName()/applicationName().
-        settings_ = std::make_unique<QSettings>();
-    }
-}
+// Pipeline H phase-3: when PDFE_SETTINGS_PATH is set to a non-empty absolute
+// INI path, AppSettings uses that file (IniFormat) instead of the default
+// Qt-managed per-org/app location. Tests use this for cross-process
+// determinism: each test points two PDFE process launches at the same fresh
+// INI file. The rule itself now lives in app/SettingsStore.h, where the
+// image-stamp and signature-image stores share it (DCA 0136);
+// both branches are what they were here.
+AppSettings::AppSettings() : settings_(openSettingsStore()) {}
 
 AppSettings::~AppSettings() = default;
 

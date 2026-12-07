@@ -208,6 +208,8 @@ add_executable(pdfe_tests
     test_document.cpp
     test_document_save_file_lock.cpp
     test_document_save_atomic.cpp
+    test_modal_watchdog.cpp          # GitHub #478: process-wide modal watchdog
+    test_pdfe_application.cpp        # GitHub #482: event-loop boundary for PdfeException
     # F10 — save-path and session failure injection. The harness
     # (support/SaveFailureInjection.cpp) is a COMPILED SOURCE of this target,
     # used by test_save_failure_injection.cpp AND test_save_kill_window.cpp.
@@ -719,6 +721,12 @@ add_executable(pdfe_tests
     # per-mark methods, every placement shape), page-scoped Flatten Form,
     # flattened images, and the metadata stripper's bounds.
     test_redaction_image_model.cpp
+    # GitHub #455 / #456: Apply Redactions reports image content under a mark
+    # that it cannot remove (patterns, soft masks, Type 3 glyphs, shared images).
+    test_redaction_unremoved_content.cpp
+    # GitHub #515 / #517 / #501: redaction and page operations on a signed
+    # document ask first; signing flushes the text-alignment queue.
+    test_signed_document_changes.cpp
     test_exif_strip_bounds.cpp
     # Phase 6 of image-placement-state: the OCR image write-back (frame,
     # matrix, image state, one placement only) and the content-stream tagger
@@ -801,6 +809,12 @@ add_executable(pdfe_tests
     test_select_tool_rotation_handle.cpp
     test_pdfcanvas_setdocument_tool_release.cpp
     test_form_fields_after_save.cpp   # DCA 0128: form fields dead after save / reopen
+    test_sign_reopen_holders.cpp      # DCA 0132: holders left on the freed document after a sign
+    test_form_field_page_resolution.cpp   # DCA 0133: form field looked up on the viewport-centre page
+    test_form_edit_commit_on_save.cpp     # DCA 0134: text being typed into a field was not saved
+    test_form_field_unique_names.cpp      # DCA 0135: a new field reused a name already in the document
+    test_form_edit_commit_units.cpp       # DCA 0134 / 0135: the new interfaces on their own
+    test_form_signature_placement_exits.cpp   # DCA 0136: placing a Signature field leaves creation mode
     test_create_certificate_dialog.cpp   # DCA 0129: create-certificate form validates in place
     test_visual_signature.cpp   # visual signature without a PFX (image + date stamp)
     test_substitution_info_model.cpp

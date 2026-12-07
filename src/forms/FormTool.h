@@ -3,6 +3,7 @@
 #include "FormFieldData.h"
 #include "annotations/AnnotationTool.h"
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 #include <memory>
@@ -121,6 +122,26 @@ public:
     /// True while a text field is being edited. PdfCanvas reads this to decide
     /// whether the widget should advertise Qt::WA_InputMethodEnabled.
     bool isEditingField() const { return isEditing_; }
+
+    /// DCA 0134. Commit the edit in progress, exactly as leaving the field
+    /// does (commitEdit(): one SetFieldValueCommand through commitFieldValue
+    /// when the text differs from the stored value, none when it does not,
+    /// then the blur and calculate events), and say which edit it was.
+    /// Returns nothing when no text field is being edited. The host calls
+    /// this before it writes the document; nothing else commits an edit the
+    /// user has not left.
+    std::optional<FormEditSession> commitEditForSave();
+
+    /// DCA 0134. Reopen the edit @p session describes: select the field and
+    /// start editing it with the caret where it was. The tool must already
+    /// be bound to the session's page (PdfCanvas::resumeFormFieldEdit does
+    /// that). Refuses, returning false and changing nothing, when the widget
+    /// at that index is no longer the same editable text field.
+    bool resumeEdit(const FormEditSession& session);
+
+    /// DCA 0134. The edit in progress, if its text differs from the field's
+    /// stored value. Does not change the tool.
+    std::optional<FormPendingEdit> pendingEdit() const;
 
     /// Test seam (form-field-bugs phase-2, bug-5). Drive the exact value-commit
     /// path a canvas inline edit takes — select @p widgetIndex, load @p newValue
@@ -272,7 +293,12 @@ public:
     std::function<bool(int pageIndex, int widgetIndex, const std::string& newValue)>
         commitFieldValue;
 
-    std::function<void(int widgetIndex)> fieldSelected;
+    /// A field was selected. Carries the PAGE as well as the widget index
+    /// (DCA 0133): a widget index means nothing without its page, and the host
+    /// used to supply one of its own -- the page at the centre of the viewport
+    /// -- which is a different page whenever two are visible. The lookup then
+    /// either threw (no widget at that index there) or returned another field.
+    std::function<void(int pageIndex, int widgetIndex)> fieldSelected;
     std::function<void()> fieldDeselected;
     std::function<void(int pageIndex, FormFieldType type, QRectF rect)> fieldCreated;
 
@@ -297,6 +323,10 @@ public:
     /// It now fires ONLY on an EXPLICIT exit — Esc (cancelInProgress) or a tool
     /// switch — which is the path that restores #369's reachability: after the
     /// explicit exit, interaction-mode clicks select / activate placed fields.
+    ///
+    /// DCA 0136: placing a SIGNATURE field is the one placement that does fire
+    /// it. The tool is disarmed first, the field is created, then this runs;
+    /// every other field type stays sticky. See FormTool::onMouseRelease.
     /// Same std::function idiom as the callbacks above (FormTool is not a QObject).
     std::function<void()> creationModeExited;
 

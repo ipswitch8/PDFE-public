@@ -3,7 +3,9 @@
 #include <QWidget>
 #include <QPoint>
 #include <cstdint>
+#include <exception>
 #include <memory>
+#include <utility>
 #include <QRectF>
 #include <QVector>
 #include <memory>
@@ -25,6 +27,10 @@ namespace pdfe::core {
 namespace pdfe::rendering {
     class TileCache;
     class TileRenderer;
+}
+
+namespace pdfe::forms {
+struct FormEditSession;
 }
 
 namespace pdfe::annotations {
@@ -134,6 +140,13 @@ public:
     /// Unlike clearDocument()/setDocument(), the document stays open; this only
     /// drops the tool's stale page (and its transient selection).
     void releaseActiveToolPageCache();
+
+    /// DCA 0134. Put the Form Tool back into the text-field edit @p session
+    /// describes, after a save released the tool's page: bind the tool to
+    /// the session's page, then FormTool::resumeEdit. False (nothing
+    /// changed) when the current tool is not the Form Tool or the field is
+    /// no longer the one the session names. Keyboard focus is not touched.
+    bool resumeFormFieldEdit(const pdfe::forms::FormEditSession& session);
 
     // Text edit tool (separate from annotation tools -- supports double-click, inline editing)
     void setTextEditTool(std::unique_ptr<pdfe::textedit::TextEditTool> tool);
@@ -442,6 +455,14 @@ signals:
     /// tool is gone a visible toolbar is a set of controls wired to nothing.
     void textEditToolReleased();
 
+    /// DCA 0133: a handler of the current annotation/form tool threw while the
+    /// canvas was dispatching an input event to it. The exception has been
+    /// caught (an exception that unwinds out of a Qt event handler terminates
+    /// the application) and logged with qWarning. `action` names the event
+    /// ("mouse press", "key press", ...), `message` is the exception's what().
+    /// MainWindow shows it in the status bar.
+    void toolDispatchFailed(const QString& action, const QString& message);
+
 protected:
     void paintEvent(QPaintEvent* event) override;
     void wheelEvent(QWheelEvent* event) override;
@@ -574,6 +595,32 @@ private:
     /// against the event's pageIndex so a click on the already-bound page costs
     /// nothing.
     int toolPageIndex_ = -1;
+
+    /// DCA 0133: run one dispatch to `currentTool_` and keep anything it throws
+    /// from leaving the event handler. A tool handler calls back into the host
+    /// (field selected, value committed, field created, ...), and those
+    /// callbacks do document lookups that can throw pdfe::core::MuPdfException.
+    /// Qt does not support an exception crossing an event handler: from the
+    /// real event loop it is std::terminate. This is the BACKSTOP -- the
+    /// lookups are expected to be right on their own -- so a caught exception
+    /// is logged and reported, never swallowed silently.
+    /// @return true if `dispatch` completed, false if it threw.
+    template <typename Dispatch>
+    bool guardedToolDispatch(const char* action, Dispatch&& dispatch)
+    {
+        try {
+            std::forward<Dispatch>(dispatch)();
+            return true;
+        } catch (const std::exception& e) {
+            reportToolDispatchFailure(action, e.what());
+        } catch (...) {
+            reportToolDispatchFailure(action, nullptr);
+        }
+        return false;
+    }
+
+    /// qWarning + toolDispatchFailed. `what` may be null (a non-std exception).
+    void reportToolDispatchFailure(const char* action, const char* what);
 
     /// Bind `currentTool_` to `pageIdx`, resolving and taking ownership of that
     /// Page if it is not already the bound one. Returns false when there is no

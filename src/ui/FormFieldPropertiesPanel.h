@@ -5,6 +5,7 @@
 #include "../forms/FormFieldData.h"
 
 #include <functional>
+#include <optional>
 #include <string>
 
 class QGroupBox;
@@ -51,6 +52,19 @@ public:
     void setFormField(const pdfe::forms::FormFieldData& data);
     void clear();
 
+    /// DCA 0134. The single-line value box commits on editingFinished (Return
+    /// or focus-out). Text typed into it and not yet committed is returned
+    /// here: the field it belongs to and the text. Nothing when the box is
+    /// not showing, the field is read-only, or the text equals the value the
+    /// panel last committed or was given.
+    [[nodiscard]] std::optional<pdfe::forms::FormPendingEdit> pendingTextEdit() const;
+
+    /// DCA 0134. Commit pendingTextEdit() now, through the same slot
+    /// editingFinished runs (one fieldValueChanged). No-op when there is
+    /// nothing pending. The host calls this before it writes the document:
+    /// Ctrl+S does not take the focus out of the box, so nothing else would.
+    void commitPendingTextEdit();
+
     /// Pipeline c91e7f3a phase-5 test-only seam: set the text-field value
     /// programmatically and immediately emit fieldValueChanged, bypassing the
     /// UIA ValuePattern → editingFinished race. Safe to call from any slot;
@@ -78,6 +92,12 @@ public:
     /// Reading it live is also simply more correct: the panel is the thing that
     /// knows what is selected, so there is no second copy to fall out of date.
     [[nodiscard]] int currentWidgetIndex() const { return currentData_.widgetIndex; }
+
+    /// The page the field currently shown is on, or -1 when the panel is
+    /// cleared. DCA 0133: currentWidgetIndex() is an index INTO THIS PAGE. A
+    /// caller that pairs it with any other page (the canvas's current page,
+    /// say) acts on a different field or on none.
+    [[nodiscard]] int currentPageIndex() const { return currentData_.pageIndex; }
 
     /// GitHub #253. The type of the field currently shown. Lets a caller tell a
     /// choice field from a text field without re-querying the FormManager.

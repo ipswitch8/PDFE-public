@@ -42,6 +42,7 @@
 #  endif
 #  include <windows.h>
 #  include <io.h>      // _chsize_s / _fileno — the staging output's truncate
+#  include <fcntl.h>   // _O_RDONLY/_O_BINARY — GitHub #477 share-delete open
 #else
 #  include <fcntl.h>
 #  include <unistd.h>
@@ -62,6 +63,145 @@ static std::string mupdfPathUtf8(const std::filesystem::path& p)
 {
     const std::u8string u8 = p.u8string();
     return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
+}
+
+// ---------------------------------------------------------------------------
+// GitHub #477 — open the document through a stream whose Windows handle grants
+// FILE_SHARE_DELETE, so a save can rename over the file while it is held.
+//
+// MuPDF's fz_open_document(path) opens the file with the CRT (_wfopen), whose
+// strongest sharing is _SH_DENYNO: other readers and writers are allowed, but
+// FILE_SHARE_DELETE is not expressible through the CRT at all. That handle
+// lives as long as the fz_document — and every live Page keeps the fz_document
+// (fz_keep_document), so ANY page held anywhere across a save keeps a
+// no-share-delete handle on the very file StagingFile::commitOverWithRetry has
+// to rename over. Even FileRenameInfoEx with POSIX semantics cannot supersede
+// a destination whose open handles lack FILE_SHARE_DELETE, so the GUI's
+// File > Save failed deterministically ("Access is denied") whenever a canvas,
+// tool or panel still held a page. The save path's point mitigations
+// (toolPage_.reset(), command-page rebinds) each covered one holder and the
+// form tool's editing state was the one they missed.
+//
+// Opening through our own CreateFileW(FILE_SHARE_READ|WRITE|DELETE) handle
+// gives Windows the POSIX rename semantics the save path was designed for: a
+// straggler handle keeps reading the superseded bytes (exactly as on Linux)
+// and the replace succeeds. The stream owns the FILE* and closes it when the
+// document drops the stream. POSIX arm: fz_open_document unchanged.
+//
+// Called inside MuPdfContext::execute* lambdas: fz_try discipline only — no
+// C++ objects with destructors cross any fz_throw path (see mupdf-gotchas).
+#if defined(_WIN32)
+struct ShareDeleteFileState {
+    FILE* file;
+    unsigned char buffer[4096];
+};
+
+static int shareDeleteNext(fz_context* ctx, fz_stream* stm, size_t max)
+{
+    (void)max;
+    ShareDeleteFileState* s = static_cast<ShareDeleteFileState*>(stm->state);
+    size_t n = fread(s->buffer, 1, sizeof(s->buffer), s->file);
+    if (n < sizeof(s->buffer) && ferror(s->file))
+        fz_throw(ctx, FZ_ERROR_SYSTEM, "read error in share-delete stream");
+    stm->rp = s->buffer;
+    stm->wp = s->buffer + n;
+    stm->pos += static_cast<int64_t>(n);
+    if (n == 0)
+        return EOF;
+    return *stm->rp++;
+}
+
+static void shareDeleteSeek(fz_context* ctx, fz_stream* stm, int64_t offset,
+                            int whence)
+{
+    ShareDeleteFileState* s = static_cast<ShareDeleteFileState*>(stm->state);
+    if (_fseeki64(s->file, offset, whence) != 0)
+        fz_throw(ctx, FZ_ERROR_SYSTEM, "cannot seek in share-delete stream");
+    stm->pos = _ftelli64(s->file);
+    stm->rp = stm->wp;  // drain the buffer: next read refills at the new pos
+}
+
+static void shareDeleteDrop(fz_context* ctx, void* state_)
+{
+    ShareDeleteFileState* s = static_cast<ShareDeleteFileState*>(state_);
+    if (s) {
+        if (s->file)
+            fclose(s->file);
+        fz_free(ctx, s);
+    }
+}
+#endif  // _WIN32
+
+/// fz_open_document, but on Windows through a FILE_SHARE_DELETE handle.
+/// Throws through the fz machinery only (call inside execute*/fz_try).
+static fz_document* openDocumentShareDelete(fz_context* ctx,
+                                            const char* pathUtf8)
+{
+#if defined(_WIN32)
+    fz_document* doc = nullptr;
+    fz_stream* stm = nullptr;
+    ShareDeleteFileState* state = nullptr;
+    FILE* f = nullptr;
+    fz_var(stm);
+    fz_var(state);
+    fz_var(f);
+    fz_try(ctx)
+    {
+        const int n =
+            MultiByteToWideChar(CP_UTF8, 0, pathUtf8, -1, nullptr, 0);
+        if (n <= 0)
+            fz_throw(ctx, FZ_ERROR_ARGUMENT, "invalid UTF-8 path: %s",
+                     pathUtf8);
+        wchar_t* w = static_cast<wchar_t*>(
+            fz_malloc(ctx, static_cast<size_t>(n) * sizeof(wchar_t)));
+        MultiByteToWideChar(CP_UTF8, 0, pathUtf8, -1, w, n);
+        HANDLE h = ::CreateFileW(
+            w, GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        const DWORD err = ::GetLastError();
+        fz_free(ctx, w);
+        if (h == INVALID_HANDLE_VALUE)
+            fz_throw(ctx, FZ_ERROR_SYSTEM,
+                     "cannot open %s (Win32 error %u)", pathUtf8,
+                     static_cast<unsigned>(err));
+        const int fd =
+            _open_osfhandle(reinterpret_cast<intptr_t>(h), _O_RDONLY | _O_BINARY);
+        if (fd < 0) {
+            ::CloseHandle(h);
+            fz_throw(ctx, FZ_ERROR_SYSTEM,
+                     "cannot wrap the share-delete handle for %s", pathUtf8);
+        }
+        f = _fdopen(fd, "rb");
+        if (!f) {
+            _close(fd);
+            fz_throw(ctx, FZ_ERROR_SYSTEM,
+                     "cannot open a stdio stream over %s", pathUtf8);
+        }
+        state = fz_malloc_struct(ctx, ShareDeleteFileState);
+        state->file = f;
+        stm = fz_new_stream(ctx, state, shareDeleteNext, shareDeleteDrop);
+        state = nullptr;  // the stream owns state (and the FILE*) from here
+        f = nullptr;
+        stm->seek = shareDeleteSeek;
+        doc = fz_open_document_with_stream(ctx, pathUtf8, stm);
+    }
+    fz_always(ctx)
+    {
+        fz_drop_stream(ctx, stm);  // the document keeps its own reference
+    }
+    fz_catch(ctx)
+    {
+        if (state)
+            fz_free(ctx, state);  // fz_new_stream threw before taking it
+        if (f)
+            fclose(f);  // the stream never took ownership
+        fz_rethrow(ctx);
+    }
+    return doc;
+#else
+    return fz_open_document(ctx, pathUtf8);
+#endif
 }
 
 // R2-04 (data-loss): flush a just-written file to stable storage before we
@@ -779,7 +919,7 @@ Document::Document(
     // cleanly. This raw open therefore assumes a pre-vetted file.
     pImpl->doc = pImpl->context->executeReturn<fz_document*>(
         [&pathStr](fz_context* ctx) -> fz_document* {
-            return fz_open_document(ctx, pathStr.c_str());
+            return openDocumentShareDelete(ctx, pathStr.c_str());
         }
     );
 
@@ -3425,7 +3565,7 @@ void Document::save(const std::filesystem::path& path) {
         std::string reopenStr = mupdfPathUtf8(path);
         pImpl->doc = pImpl->context->executeReturn<fz_document*>(
             [&reopenStr](fz_context* ctx) -> fz_document* {
-                return fz_open_document(ctx, reopenStr.c_str());
+                return openDocumentShareDelete(ctx, reopenStr.c_str());
             }
         );
         pImpl->pdfDoc = pImpl->context->executeReturn<pdf_document*>(
@@ -3458,7 +3598,7 @@ void Document::save(const std::filesystem::path& path) {
     std::string pathStr = mupdfPathUtf8(path);
     pImpl->doc = pImpl->context->executeReturn<fz_document*>(
         [&pathStr](fz_context* ctx) -> fz_document* {
-            return fz_open_document(ctx, pathStr.c_str());
+            return openDocumentShareDelete(ctx, pathStr.c_str());
         }
     );
     pImpl->pdfDoc = pImpl->context->executeReturn<pdf_document*>(
@@ -3839,7 +3979,7 @@ void Document::saveThroughExternalRewrite(
     std::string pathStr = mupdfPathUtf8(target);
     pImpl->doc = pImpl->context->executeReturn<fz_document*>(
         [&pathStr](fz_context* ctx) -> fz_document* {
-            return fz_open_document(ctx, pathStr.c_str());
+            return openDocumentShareDelete(ctx, pathStr.c_str());
         });
     pImpl->pdfDoc = pImpl->context->executeReturn<pdf_document*>(
         [this](fz_context* ctx) -> pdf_document* {
@@ -4687,7 +4827,7 @@ void Document::saveIncrementalStaged(bool* reloadedFromDisk,
     try {
         pImpl->doc = pImpl->context->executeReturn<fz_document*>(
             [&pathStr](fz_context* ctx) -> fz_document* {
-                return fz_open_document(ctx, pathStr.c_str());
+                return openDocumentShareDelete(ctx, pathStr.c_str());
             }
         );
         pImpl->pdfDoc = pImpl->context->executeReturn<pdf_document*>(

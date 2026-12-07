@@ -4,6 +4,8 @@
 // feature shares the storage shape the stamp picker already relies on.
 #include "SignatureImageLibrary.h"
 
+#include "app/SettingsStore.h"
+
 #include <QBuffer>
 #include <QByteArray>
 #include <QSettings>
@@ -77,11 +79,13 @@ QStringList SignatureImageLibrary::signatureImageNames() const
 
 void SignatureImageLibrary::saveToSettings() const
 {
-    // Bare QSettings — follows the ambient org/app identity, exactly like
-    // ImageStampLibrary::saveToSettings (ImageStampLibrary.cpp:68). Do NOT
-    // pin an org/app pair here: that would make the hive unreachable to the
-    // SettingsScope test seam (meta-audit follow-up F33).
-    QSettings settings;
+    // The shared settings store: the ambient org/app identity, or the file
+    // PDFE_SETTINGS_PATH names (app/SettingsStore.h, DCA 0136), exactly like
+    // ImageStampLibrary::saveToSettings. Do NOT pin an org/app pair here:
+    // that would make the hive unreachable to the SettingsScope test seam
+    // (meta-audit follow-up F33).
+    const auto store = pdfe::app::openSettingsStore();  // honours PDFE_SETTINGS_PATH
+    QSettings& settings = *store;
     settings.beginGroup(QStringLiteral("pdfe/signatureImages"));
     settings.remove(QString());  // clear previous group contents
     QStringList names;
@@ -112,7 +116,8 @@ void SignatureImageLibrary::saveToSettings() const
 void SignatureImageLibrary::loadFromSettings()
 {
     images_.clear();
-    QSettings settings;
+    const auto store = pdfe::app::openSettingsStore();  // honours PDFE_SETTINGS_PATH
+    QSettings& settings = *store;
     settings.beginGroup(QStringLiteral("pdfe/signatureImages"));
     QStringList order = settings.value(QStringLiteral("__order")).toStringList();
     for (const QString& key : order) {

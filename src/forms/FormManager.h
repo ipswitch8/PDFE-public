@@ -91,6 +91,39 @@ public:
     /// calculation-order editor with the full universe of candidates.
     std::vector<std::string> listFieldNames(const pdfe::core::Document* doc);
 
+    /// DCA 0135. Every fully qualified field name the document uses, for
+    /// choosing a name that is not one of them:
+    ///   * every node of the AcroForm field tree that has a /T, at every
+    ///     level. A NON-TERMINAL field's name is included ("grp" as well as
+    ///     "grp.child"): a new top-level field called "grp" would be a second
+    ///     node with that name, although no widget carries it;
+    ///   * every widget annotation on every page, by the name MuPDF resolves
+    ///     for it through /Parent, so a widget that is on a page but missing
+    ///     from the field tree still counts.
+    /// Unlike listFieldNames(), which reports terminal fields for the
+    /// calculation-order editor. May contain a name more than once. Throws
+    /// MuPdfException if the document cannot be read.
+    std::vector<std::string> usedFieldNames(const pdfe::core::Document* doc);
+
+    /// DCA 0135. A name for a new top-level field that is not in
+    /// usedFieldNames(): @p base followed by the smallest number, counting
+    /// from 1, that gives an unused name ("Field1", "Field2", ...). With
+    /// @p bareBaseFirst the base alone is tried first and the numbers start
+    /// at 2 ("Signature", "Signature2", ...). The answer depends on the
+    /// document only, never on what this process created before. @p base
+    /// must not contain '.', which separates the levels of a qualified name.
+    std::string unusedFieldName(const pdfe::core::Document* doc,
+                                const std::string& base, bool bareBaseFirst);
+
+    /// TEST SEAM (DCA 0134), same shape as Page::failNextRenderForTest. The
+    /// next setFieldValue() (one-shot) raises a MuPDF error AFTER it has
+    /// written the value and BEFORE it regenerates the appearance: the
+    /// part-way failure a caller that must undo the write has to survive.
+    /// @p armed false disarms a fault that was not consumed.
+    static void failNextValueWriteAfterSetForTest(bool armed = true);
+    /// True while the one-shot fault above is armed and not yet consumed.
+    [[nodiscard]] static bool valueWriteFaultArmedForTest();
+
     /// F15 / PDF-41: read the AcroForm's /NeedAppearances flag. Returns false
     /// when the document has no AcroForm or no /NeedAppearances entry (the
     /// spec default).

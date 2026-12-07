@@ -649,11 +649,15 @@ INSTANTIATE_TEST_SUITE_P(TextAndChoice, FormFieldLoadedAppearanceModel,
 
 #include "forms/FormTool.h"
 
+#include "helpers/real_keyboard.h"   // FormFieldEditPaintCanvasIme types with it (DCA 0134)
+
 #include <QFont>
 #include <QFontMetricsF>
 #include <QKeyEvent>
 #include <QMouseEvent>
 #include <QString>
+
+namespace realkb = pdfe::test::realkb;
 
 namespace {
 
@@ -2201,14 +2205,22 @@ protected:
 
         // Click the field through the canvas, as the user does: the canvas
         // binds the tool to the clicked page and starts the edit.
+        //
+        // DCA 0134: with the real input path (tests/helpers/real_keyboard.h).
+        // The canvas is this test's top-level window; it is shown and made
+        // active, the click is a real mouse click delivered to its QWindow,
+        // and it must leave the canvas with the keyboard focus. This used to
+        // be a QMouseEvent handed to the canvas with sendEvent, followed by
+        // QKeyEvents handed to it the same way, which proves nothing about
+        // where a real click or key goes.
+        ASSERT_TRUE(realkb::showAndActivate(canvas_.get()));
+        QApplication::processEvents();
+        ASSERT_FLOAT_EQ(canvas_->zoom(), 2.0f) << "harness: showing the canvas changed the zoom";
         const QPointF centre = toWidget(kWideRect.center());
-        QMouseEvent press(QEvent::MouseButtonPress, centre, canvas_->mapToGlobal(centre),
-                          Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
-        QApplication::sendEvent(canvas_.get(), &press);
-        QMouseEvent release(QEvent::MouseButtonRelease, centre,
-                            canvas_->mapToGlobal(centre), Qt::LeftButton,
-                            Qt::NoButton, Qt::NoModifier);
-        QApplication::sendEvent(canvas_.get(), &release);
+        ASSERT_TRUE(realkb::clickAt(canvas_.get(), centre.toPoint()));
+        QApplication::processEvents();
+        ASSERT_TRUE(realkb::focusIsOn(canvas_.get(), canvas_.get()))
+            << "harness: the click did not give the canvas the keyboard focus";
         ASSERT_TRUE(tool_->isEditingField())
             << "harness: clicking the field through the canvas did not start an edit";
         ASSERT_TRUE(canvas_->inputMethodEnabledForTesting())
@@ -2242,16 +2254,16 @@ protected:
             .adjusted(4, 4, -4, -4);
     }
 
+    // Real keys: to the canvas's top-level QWindow, after checking that the
+    // canvas is the widget Qt will route them to (DCA 0134).
     void typeOnCanvas(const QString& s) {
-        for (const QChar ch : s) {
-            QKeyEvent ev(QEvent::KeyPress, 0, Qt::NoModifier, QString(ch));
-            QApplication::sendEvent(canvas_.get(), &ev);
-        }
+        ASSERT_TRUE(realkb::typeText(canvas_.get(), canvas_.get(), s));
+        QApplication::processEvents();
     }
 
     void keyOnCanvas(int k) {
-        QKeyEvent ev(QEvent::KeyPress, k, Qt::NoModifier);
-        QApplication::sendEvent(canvas_.get(), &ev);
+        ASSERT_TRUE(realkb::pressKey(canvas_.get(), canvas_.get(), static_cast<Qt::Key>(k)));
+        QApplication::processEvents();
     }
 
     // Paint the canvas (paintEvent -> FormTool::onPaintOverlay), then ask it

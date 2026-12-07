@@ -4,6 +4,7 @@ add_library(pdfe_app STATIC
     LogHandler.cpp
     LoggingPreferences.cpp
     CrashHandler.cpp
+    PdfeApplication.cpp   # GitHub #482: event-loop boundary for PdfeException
     ProcessMitigations.cpp
     # GitHub #213 / WIN-71 — partial suspend/resume handling. The decision
     # logic is headless so GoogleTest can drive it without a real suspend; see

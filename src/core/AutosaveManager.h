@@ -32,6 +32,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -104,6 +105,38 @@ public:
     /// path). Recorded into future sidecars.
     void setSourcePath(std::filesystem::path sourcePath);
 
+    /// DCA 0132. Point the engine at a DIFFERENT Document object, for a caller
+    /// that has replaced the document it was constructed with (the in-session
+    /// sign saves under a new name and reopens, which frees the old Document).
+    /// @p doc may be null: the engine then has no document, the timer is
+    /// stopped, and autosaveNow() is a no-op.
+    ///
+    /// The session's recovery sidecar and copy are removed and the dirty
+    /// baseline is taken from @p doc, exactly as clearRecovery() does after a
+    /// clean save: the replacement is a file that was just written, so there is
+    /// nothing to recover. The OLD document is never touched, so this is safe
+    /// to call after it has been freed.
+    void rebindDocument(Document* doc, std::filesystem::path sourcePath);
+
+    /// The document this engine snapshots. May be a dangling pointer if the
+    /// owner freed the document without rebinding; isBoundToLiveDocument() is
+    /// the check that tells the two apart.
+    [[nodiscard]] Document* document() const { return doc_; }
+
+    /// The source path recorded into sidecars ("originalPath").
+    [[nodiscard]] const std::filesystem::path& sourcePath() const { return sourcePath_; }
+
+    /// True when the engine has a document and that Document object is still
+    /// alive (Document::lifetimeSentinel()). False means doc_ is null or
+    /// dangling. DCA 0132: autosaveNow() and clearRecovery() consult this
+    /// before they touch the document, so a missed rebind costs a skipped
+    /// snapshot, never a use-after-free. A pointer comparison cannot give this
+    /// answer: a replacement Document is routinely allocated at the address
+    /// the freed one had.
+    [[nodiscard]] bool isBoundToLiveDocument() const {
+        return doc_ != nullptr && !docAlive_.expired();
+    }
+
     /// Register a callback invoked from autosaveNow() AFTER the decision to
     /// write and immediately BEFORE the recovery snapshot is taken. It gives
     /// the UI a chance to commit deferred, in-panel edits into the live
@@ -112,6 +145,33 @@ public:
     /// flush the UI already performs before a real File>Save. A throwing flush
     /// must never abort the snapshot — exceptions are swallowed.
     void setPreSnapshotFlush(std::function<void()> fn);
+
+    /// DCA 0134. Text the user is typing into an editor that has not
+    /// committed it (a form field being edited) is in neither dirty signal:
+    /// no undo command exists for it and the document has not changed. The
+    /// probe lets the UI report it. It returns a token that identifies the
+    /// uncommitted text (empty: there is none) and is called on every
+    /// autosaveNow(), BEFORE the decision to write:
+    ///   * a token different from the one the last snapshot was written with
+    ///     makes this call write, whatever the two dirty signals say. That
+    ///     covers text typed in an otherwise clean document, more text typed
+    ///     since, and text that was cancelled (the snapshot must stop
+    ///     carrying it);
+    ///   * an unchanged token adds nothing: the snapshot already has it.
+    /// The engine only compares tokens. Putting the text into the document
+    /// for the snapshot is the pre-snapshot flush's job, and taking it out
+    /// again is setPostSnapshotRestore's. A throwing probe counts as "none".
+    void setUncommittedEditProbe(std::function<std::string()> fn);
+
+    /// DCA 0134. Invoked after the snapshot attempt, whether or not the write
+    /// succeeded, whenever the pre-snapshot flush was invoked. The UI undoes
+    /// here what its flush put into the live document ONLY for the snapshot
+    /// (the text of an edit still in progress), so that a snapshot taken on
+    /// a timer leaves the document, the undo stack and the open edit as they
+    /// were. The content-version baseline is read after it, so the write and
+    /// its reversal do not look like a new change at the next tick.
+    /// Exceptions are swallowed.
+    void setPostSnapshotRestore(std::function<void()> fn);
 
     /// Whether a recovery sidecar for this session currently exists on disk.
     [[nodiscard]] bool hasRecovery() const;
@@ -251,6 +311,9 @@ private:
     static void noteSidecarWriteDuration(long long elapsedMs);
 
     Document* doc_ = nullptr;
+    // Expires when *doc_ is destroyed (DCA 0132). Held weakly, as
+    // Document::lifetimeSentinel() requires.
+    std::weak_ptr<const void> docAlive_;
     pdfe::commands::UndoManager* undo_ = nullptr;
     std::filesystem::path sourcePath_;
     std::filesystem::path recoveryDir_;
@@ -275,6 +338,13 @@ private:
 
     // Pre-snapshot flush hook (see setPreSnapshotFlush). Empty by default.
     std::function<void()> preSnapshotFlush_;
+
+    // DCA 0134 (see setUncommittedEditProbe / setPostSnapshotRestore).
+    std::function<std::string()> uncommittedEditProbe_;
+    std::function<void()> postSnapshotRestore_;
+    // The probe's token when the current snapshot was written; empty when
+    // there is no snapshot or it carries no uncommitted text.
+    std::string lastAutosaveEditToken_;
 };
 
 }  // namespace pdfe::core

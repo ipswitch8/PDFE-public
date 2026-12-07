@@ -84,6 +84,7 @@
   "check_win87_publish_shapes.py",
   "check_workflow_expressions.py",
   "check_workflow_triggers.py",
+  "ci_tree_already_green.py",
   "f48_producer_probe.py",
   "fz_try_raii_scan.py",
   "mutation_kill.py",

@@ -162,7 +162,14 @@ void PdfCanvas::setDocument(pdfe::core::Document* doc,
     // Page::fzPage → 0xC0000005. clearDocument() already releases here on close;
     // setDocument() (reopen) must do the same. Harmless on the initial open
     // (nulls an already-null page_ / no-op text-edit tool).
-    if (document_ != doc) {
+    //
+    // DCA 0132: "a different document" is not only "a different pointer". The
+    // in-session sign frees the old Document and opens a new one, and the new
+    // object can be allocated at the address the old one had. The pointers
+    // then compare equal, the release below was skipped, and the tool kept
+    // drawing on a Page of the document that is gone. documentAlive_ expires
+    // with the Document this canvas was bound to, whatever its address.
+    if (document_ != doc || (document_ && documentAlive_.expired())) {
         clearTextEditTool();
         if (currentTool_) {
             currentTool_->onDocumentClosing();
@@ -239,6 +246,18 @@ void PdfCanvas::releaseActiveToolPageCache()
     // every press at its `if (!page_)` guard until the user switched tools:
     // after File > Save a form field could not be clicked into.
     releaseToolPage();
+}
+
+bool PdfCanvas::resumeFormFieldEdit(const pdfe::forms::FormEditSession& session)
+{
+    auto* formTool = dynamic_cast<pdfe::forms::FormTool*>(currentTool_.get());
+    if (!formTool) return false;
+    if (!bindToolToPage(session.pageIndex)) return false;
+    const bool resumed = formTool->resumeEdit(session);
+    // The edit decides whether the widget takes input-method events.
+    updateInputMethodEnabled();
+    update();
+    return resumed;
 }
 
 void PdfCanvas::clearDocument()
@@ -507,6 +526,21 @@ void PdfCanvas::setCurrentTool(std::unique_ptr<pdfe::annotations::AnnotationTool
         };
     }
     updateInputMethodEnabled();
+}
+
+// DCA 0133. Called from guardedToolDispatch() (PdfCanvas.h) when a tool
+// handler threw. Follows the reporting MainWindow::createFormField already
+// uses for a failing form operation: qWarning for the log, then a status-bar
+// message -- which MainWindow shows on toolDispatchFailed, because the canvas
+// has no status bar of its own. No dialog: a mouse-move handler can fail on
+// every move.
+void PdfCanvas::reportToolDispatchFailure(const char* action, const char* what)
+{
+    const QString message =
+        what ? QString::fromUtf8(what) : tr("unknown error");
+    qWarning("PdfCanvas: the active tool failed on %s: %s", action,
+             qUtf8Printable(message));
+    emit toolDispatchFailed(QString::fromLatin1(action), message);
 }
 
 // GitHub #269. Reconcile the tool's page with the page the event names, before
@@ -1394,8 +1428,14 @@ void PdfCanvas::mousePressEvent(QMouseEvent* event)
             // GitHub #269: act on the page that was clicked, not the page the
             // tool was activated on. A failure to resolve means we must NOT
             // dispatch -- the tool would write to a stale page.
+            //
+            // DCA 0133: guarded. FormTool's press selects a field and calls
+            // back into MainWindow, whose lookup threw "Widget index out of
+            // range" straight through this handler and terminated the app.
             if (bindToolToPage(pageIdx)) {
-                currentTool_->onMousePress(event, pageIdx, pdfPoint);
+                guardedToolDispatch("mouse press", [&]() {
+                    currentTool_->onMousePress(event, pageIdx, pdfPoint);
+                });
             }
             // A click can start a form-field edit; resync the IME attribute.
             updateInputMethodEnabled();
@@ -1418,7 +1458,17 @@ void PdfCanvas::mousePressEvent(QMouseEvent* event)
             QPointF pageOrigin(pageLeft, pageTop);
             QPointF pdfPoint = pdfe::core::CoordinateTransform::screenToPdf(
                 event->pos(), zoomLevel_, pageOrigin, pageHeightPt);
-            QMenu* menu = currentTool_->onContextMenu(event, pageIdx, pdfPoint);
+            QMenu* menu = nullptr;
+            if (!guardedToolDispatch("context menu", [&]() {
+                    menu = currentTool_->onContextMenu(event, pageIdx, pdfPoint);
+                })) {
+                // DCA 0133: the tool failed while building its menu and the
+                // failure has been reported. Do not fall through to the
+                // default menu as if the tool had simply offered none.
+                update();
+                event->accept();
+                return;
+            }
             if (menu) {
                 menu->exec(event->globalPosition().toPoint());
                 delete menu;
@@ -1563,7 +1613,9 @@ void PdfCanvas::mouseMoveEvent(QMouseEvent* event)
             QPointF pdfPoint = pdfe::core::CoordinateTransform::screenToPdf(
                 event->pos(), zoomLevel_, pageOrigin, pageHeightPt);
 
-            currentTool_->onMouseMove(event, pageIdx, pdfPoint);
+            guardedToolDispatch("mouse move", [&]() {  // DCA 0133
+                currentTool_->onMouseMove(event, pageIdx, pdfPoint);
+            });
             update(); // Request repaint for tool overlay
             event->accept();
             return;
@@ -1668,7 +1720,11 @@ void PdfCanvas::mouseReleaseEvent(QMouseEvent* event)
             QPointF pdfPoint = pdfe::core::CoordinateTransform::screenToPdf(
                 event->pos(), zoomLevel_, pageOrigin, pageHeightPt);
 
-            currentTool_->onMouseRelease(event, pageIdx, pdfPoint);
+            // DCA 0133: guarded. A release ends a field-creation drag, which
+            // calls back into MainWindow (fieldCreated).
+            guardedToolDispatch("mouse release", [&]() {
+                currentTool_->onMouseRelease(event, pageIdx, pdfPoint);
+            });
             updateInputMethodEnabled();
             update(); // Request repaint for tool overlay
             event->accept();
@@ -1751,7 +1807,9 @@ void PdfCanvas::mouseDoubleClickEvent(QMouseEvent* event)
             // GitHub #269, as for the press above. This is the path that
             // reaches MainWindow::onStickyNoteDoubleClicked.
             if (bindToolToPage(pageIdx)) {
-                currentTool_->onMouseDoubleClick(event, pageIdx, pdfPoint);
+                guardedToolDispatch("double click", [&]() {  // DCA 0133
+                    currentTool_->onMouseDoubleClick(event, pageIdx, pdfPoint);
+                });
             }
             update();
             event->accept();
@@ -1790,7 +1848,15 @@ void PdfCanvas::keyPressEvent(QKeyEvent* event)
         }
     }
     if (currentTool_) {
-        currentTool_->onKeyPress(event);
+        // DCA 0133: guarded. Tab selects the next form field and a key can
+        // commit an edit; both call back into MainWindow. A key the tool threw
+        // on is treated as consumed: it must not ALSO scroll the page or run a
+        // canvas shortcut below.
+        if (!guardedToolDispatch("key press", [&]() {
+                currentTool_->onKeyPress(event);
+            })) {
+            event->accept();
+        }
         // Tab/Escape can start or end a form-field edit; resync the attribute.
         updateInputMethodEnabled();
         update();

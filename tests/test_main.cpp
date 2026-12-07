@@ -2,6 +2,8 @@
 #include <QApplication>
 
 #include "fixture_immutability_guard.h"  // GitHub #386
+#include "helpers/modal_watchdog.h"  // GitHub #478: bound unattended modals
+#include "app/PdfeApplication.h"     // GitHub #482: the product's event-loop boundary
 #include "security_oracles.h"  // pdfe_test::testProcessJob() — ProcessSpawnGuard scoping
 
 #ifdef _WIN32
@@ -91,7 +93,17 @@ int main(int argc, char** argv) {
     qputenv("PDFE_TEST_NO_UPDATE_CHECK", "1");
 
     // QApplication must be created before any Qt widgets/printers/screens
-    QApplication app(argc, argv);
+    // GitHub #482: run under the product's own application class, so tests see
+    // the same notify() boundary users do. A PdfeException that escapes a
+    // handler in a test is contained (not an abort) and FAILS the current test,
+    // naming the handler: before #482 it took the whole shard down.
+    pdfe::app::PdfeApplication app(argc, argv);
+    pdfe::app::PdfeApplication::setContainedExceptionReporter(
+        [](const pdfe::app::ContainedException& ex) {
+            ADD_FAILURE() << "a " << ex.exceptionType << " escaped " << ex.receiverClass
+                          << " '" << ex.receiverName << "' (event type " << ex.eventType
+                          << ") and was contained by PdfeApplication::notify: " << ex.what;
+        });
     QCoreApplication::setOrganizationName("PDFE");
     QCoreApplication::setApplicationName("PDFE");
     // Derive from the single build source of truth (PDFE_VERSION_STRING =
@@ -107,5 +119,8 @@ int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);
     // GitHub #386: fail the test that rewrites a tracked fixture, by name.
     pdfe_test::installFixtureImmutabilityGuard(TEST_FIXTURES_DIR);
+    // GitHub #478: an unattended app-modal (e.g. a surprise "Save Error" box)
+    // must fail its test within a bounded time, never wedge the shard.
+    pdfe_test::installModalWatchdog();
     return RUN_ALL_TESTS();
 }

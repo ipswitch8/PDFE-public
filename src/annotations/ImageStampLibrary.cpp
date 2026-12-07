@@ -1,5 +1,7 @@
 #include "ImageStampLibrary.h"
 
+#include "app/SettingsStore.h"
+
 #include <QBuffer>
 #include <QByteArray>
 #include <QSettings>
@@ -65,7 +67,8 @@ QStringList ImageStampLibrary::stampNames() const
 
 void ImageStampLibrary::saveToSettings() const
 {
-    QSettings settings;
+    const auto store = pdfe::app::openSettingsStore();  // honours PDFE_SETTINGS_PATH
+    QSettings& settings = *store;
     settings.beginGroup(QStringLiteral("pdfe/imageStamps"));
     settings.remove(QString());  // clear previous group contents
     QStringList names;
@@ -88,7 +91,8 @@ void ImageStampLibrary::saveToSettings() const
 void ImageStampLibrary::loadFromSettings()
 {
     stamps_.clear();
-    QSettings settings;
+    const auto store = pdfe::app::openSettingsStore();  // honours PDFE_SETTINGS_PATH
+    QSettings& settings = *store;
     settings.beginGroup(QStringLiteral("pdfe/imageStamps"));
     QStringList order = settings.value(QStringLiteral("__order")).toStringList();
     for (const QString& key : order) {

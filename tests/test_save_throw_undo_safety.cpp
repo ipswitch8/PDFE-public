@@ -26,14 +26,32 @@
 // Parametrized over every Page*-holding command family (Image insert/resize/
 // rotate/crop/remove, Annotation, Redaction, Form, Signature — the families that
 // override rebindPage). For each: apply the op via a real UndoManager with a live
-// commandPages vector, INJECT a save throw (hold an EXTRA live Page beyond
-// commandPages so the full-rewrite save is file-locked and Document::save throws
-// — the mechanism proven by test_document_save_file_lock.cpp), assert the save
-// threw, then undo() and assert NO crash/UAF and a defined result — proving every
-// command was rebound despite the throw. RED (UAF, hard under ASan) on the
-// unpatched tree; GREEN after the fix, Debug and msvc-asan.
+// commandPages vector, INJECT a save throw, assert the save threw, then undo()
+// and assert NO crash/UAF and a defined result — proving every command was
+// rebound despite the throw. RED (UAF, hard under ASan) on the unpatched tree;
+// GREEN after the fix, Debug and msvc-asan.
+//
+// THROW INJECTION (per platform). The full-rewrite save must fail at the
+// publish step, after the temp is written and commandPages drained — the
+// residual-holder moment R2-03 must survive:
+//   * Windows: an EXTERNAL read handle on the target WITHOUT FILE_SHARE_DELETE
+//     (the A/V-scanner shape). commitOverWithRetry's POSIX-semantics rename-over
+//     cannot supersede a destination held without share-delete, so Document::save
+//     throws. (GitHub #477 changed the OLD injector here — a held extra Page no
+//     longer locks the save, because the document now opens through a
+//     FILE_SHARE_DELETE stream; see test_document_save_file_lock.cpp.)
+//   * POSIX: a read-only target, which every POSIX publish arm refuses
+//     (existingTargetIsWritable, GitHub #385).
 
-#if !defined(_WIN32)
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>   // GitHub #477: external no-share-delete throw injector
+#else
 #include <unistd.h>
 #endif
 #include <gtest/gtest.h>
@@ -258,42 +276,41 @@ TEST_P(SaveThrowUndoSafetyTest, ThrownSaveStillRebindsUndoStack) {
     doc->markRequiresFullRewrite();
 
     // ── INJECT the save throw ────────────────────────────────────────────────
-    // Hold an EXTRA live Page beyond commandPages. saveWithCommandPageRebind
-    // drains commandPages (step 2), but this extra Page keeps the source
-    // fz_document open (fz_keep_document), so the full-rewrite rename-over is
-    // file-locked and Document::save throws — exactly the residual-holder case
-    // R2-03 must survive. (Proven by test_document_save_file_lock.cpp.)
-    std::unique_ptr<Page> extraHolder = doc->page(0);
-    ASSERT_NE(extraHolder, nullptr);
-
-#if !defined(_WIN32)
-    // POSIX (GitHub #390 full-suite triage): a held Page locks nothing here, so
-    // the rename-over would land and the throw this test exists for would never
-    // happen. The same publish step is made to fail the POSIX way instead: a
-    // target the caller cannot write, which every POSIX publish arm refuses
-    // (existingTargetIsWritable, GitHub #385). It fails at the same point, after
-    // the temp is written and the command pages drained, which is the
-    // residual-holder moment R2-03 must survive. Root ignores the mode, so the
-    // case cannot be driven as root.
+    // saveWithCommandPageRebind drains commandPages (step 2) then publishes; the
+    // publish is made to fail so Document::save throws — the residual-holder
+    // moment R2-03 must survive. See the header for why the injector is per
+    // platform (GitHub #477 retired the old held-extra-Page lock on Windows).
+#if defined(_WIN32)
+    // An external read handle WITHOUT FILE_SHARE_DELETE on the destination (the
+    // A/V-scanner shape): the rename-over cannot supersede it, so save throws.
+    HANDLE externalHolder = ::CreateFileW(
+        tempPdf_.native().c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    ASSERT_NE(externalHolder, INVALID_HANDLE_VALUE)
+        << "could not stage the external no-share-delete holder";
+#else
+    // POSIX (GitHub #390 full-suite triage): a target the caller cannot write,
+    // which every POSIX publish arm refuses (existingTargetIsWritable,
+    // GitHub #385). It fails after the temp is written and the command pages
+    // drained — the residual-holder moment R2-03 must survive. Root ignores the
+    // mode, so the case cannot be driven as root.
     ASSERT_NE(::geteuid(), 0u) << "as root a read-only target does not block the publish";
     std::filesystem::permissions(tempPdf_, std::filesystem::perms::owner_read,
                                  std::filesystem::perm_options::replace);
 #endif
 
-    // (a) The save must throw (the file-lock holder blocks the rewrite).
+    // (a) The save must throw (the publish step fails).
     EXPECT_ANY_THROW({
         pdfe::core::saveWithCommandPageRebind(*doc, undo, commandPages, tempPdf_);
-    }) << "the held extra Page must lock the full-rewrite save";
+    }) << "the injected publish failure must make the full-rewrite save throw";
 
-#if !defined(_WIN32)
+#if defined(_WIN32)
+    ::CloseHandle(externalHolder);
+#else
     std::filesystem::permissions(tempPdf_, std::filesystem::perms::owner_read |
                                            std::filesystem::perms::owner_write,
                                  std::filesystem::perm_options::replace);
 #endif
-
-    // Drop the extra holder — safe: it kept the OLD (pre-save) document alive,
-    // distinct from the ORIGINAL that save() reopened on failure.
-    extraHolder.reset();
 
     // ── undo AFTER the thrown save: the UAF site on the unpatched tree ────────
     // The fix guarantees every command was rebound (to a live page or nullptr)

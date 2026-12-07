@@ -23,6 +23,22 @@ SetFieldValueCommand::SetFieldValueCommand(
 
 void SetFieldValueCommand::execute()
 {
+    if (executed_) {
+        // DCA 0134. UndoManager::execute runs a command TWICE when the top of
+        // the stack has the same mergeId and declines the merge (pinned by
+        // FormFieldReconcileCommand.UndoManagerExecutesADeclinedMergeCandidate
+        // Twice). The merge is declined whenever the two commands hold
+        // different Page objects, which in the application is always: each
+        // commit parks a page of its own. The second run used to take the
+        // undo snapshot again, from the value the first run had just written,
+        // so the undo of a field's second consecutive commit restored the
+        // value it was supposed to undo and Ctrl+Z did nothing. A save in the
+        // middle of an edit commits, so the next commit to that field was
+        // exactly this case. Re-apply without re-taking the snapshot, as
+        // SetFieldAppearanceCommand::execute does.
+        redo();
+        return;
+    }
     oldValue_ = manager_->setFieldValue(page_, widgetIndex_, newValue_);
     executed_ = true;
 }

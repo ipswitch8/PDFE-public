@@ -1,0 +1,7 @@
+# Python packages baked into the runner image (see Containerfile). Pinned to
+# the version `pip install libclang` resolved in fast-checks run logs (18.1.1 is
+# PyPI's latest, unchanged since 2024-03-17) and hash-checked: the
+# manylinux2010 wheel is a pure-Python package plus libclang.so, and it imports
+# under any CPython, including actions/setup-python's 3.12 build.
+libclang==18.1.1 \
+    --hash=sha256:c533091d8a3bbf7460a00cb6c1a71da93bffe148f172c7d03b1c31fbf8aa2a0b

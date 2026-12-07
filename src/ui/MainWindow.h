@@ -96,6 +96,7 @@ namespace pdfe::theme {
 #include "../core/TempFileSafety.h"
 
 #include "../textedit/TextEditModel.h"  // FormattingRun (needed by-value in std::vector)
+#include "../forms/FormFieldData.h"     // FormEditSession, FormPendingEdit (by-value in std::optional, DCA 0134)
 
 namespace pdfe::fonts {
     class EmbeddedFontAnalyzer;
@@ -130,6 +131,7 @@ class RedactionManager;
 
 namespace pdfe::encryption {
 class EncryptionManager;
+struct EncryptionSettings;
 }
 
 namespace pdfe::signatures {
@@ -255,6 +257,17 @@ public:
     /// sidecar would survive into the next test and make the launch-time
     /// recovery prompt fire in an unrelated one.
     void clearRecoveryForTesting();
+
+    /// DCA 0132 test accessors. The autosave engine holds a raw Document* and
+    /// a source path; a test reads both back (and drives autosaveNow()) to
+    /// prove they follow a document replacement. Null when no document is open.
+    pdfe::core::AutosaveManager* autosaveManagerForTesting() const {
+        return autosaveManager_.get();
+    }
+    /// How many document events (willSave / didSave / willClose) have reached
+    /// the callback openFile() installs, over this window's life. A document
+    /// that lost the callback stops moving this.
+    int documentEventCountForTesting() const { return *documentEventCount_; }
 
     /// Queue an alignment change for the active text span into
     /// AlignmentPipeline. No-op when no text edit session is active.
@@ -724,6 +737,14 @@ public:
     }
     /// Run the real Sign Document action against the current document.
     void triggerSignDocumentForTesting() { onSignDocument(); }
+    /// DCA 0134 test seam. The write half of Security > Save with Encryption
+    /// (writeEncryptedCopy), with the settings and the output path the two
+    /// dialogs would have returned. Everything from "commit the text being
+    /// typed" to the file on disk is the production code.
+    void saveWithEncryptionForTesting(const pdfe::encryption::EncryptionSettings& settings,
+                                      const QString& outputPath) {
+        writeEncryptedCopy(settings, outputPath);
+    }
     /// GitHub #372 — the last signing-error text recorded by
     /// showSigningError() (empty when the most recent flow produced none).
     /// Populated whether or not the dialog itself was suppressed, so a test
@@ -1264,6 +1285,73 @@ private slots:
     /// catastrophic-recovery path) the panels are cleared instead, matching
     /// canvas_->clearDocument().
     void rebindPanelsToCurrentDocument();
+    /// DCA 0132 — the ONE place that repoints everything bound to the
+    /// Document object after document_ has been REPLACED by a different
+    /// object (or dropped) without going through closeDocument()/openFile().
+    /// The in-session sign does that three ways (success, recovery reopen,
+    /// recovery reopen failed) and each used to carry its own partial list,
+    /// which is how the same use-after-free recurred for the tile renderer
+    /// (GitHub #360), the canvas (GitHub #372), the panels (GitHub #379) and
+    /// the autosave engine (DCA 0132). A new holder goes in this function,
+    /// not at a call site.
+    ///
+    /// Call it AFTER document_ holds its final value. It never dereferences
+    /// the outgoing document, which is already freed by then. @p sourcePath
+    /// is the file the current document was opened from (ignored when
+    /// document_ is null).
+    void rebindDocumentHoldersAfterReplace(const QString& sourcePath);
+
+    // --- DCA 0134: text being typed into a form field, and writing the document ---
+    //
+    // Text typed into a form field lives in an editor until the user leaves
+    // the field: the Form Tool's edit buffer, or the Form Properties panel's
+    // value box. Every path that writes the document, or decides whether
+    // there is anything unsaved, goes through ONE of the functions below
+    // first. A new writer calls one of them; it does not reach into the tool.
+
+    /// THE shared path. Commit whatever form text is being typed, as leaving
+    /// the field would: first the panel's value box (its commit also syncs
+    /// the tool's buffer), then the Form Tool's edit. Each is one
+    /// SetFieldValueCommand through the page-parking path when the text
+    /// differs from the stored value, and nothing when it does not. Returns
+    /// the Form Tool edit that was open, for resumeFormEdit(); nothing when
+    /// the tool was not editing. Never throws.
+    std::optional<pdfe::forms::FormEditSession> commitInProgressFormEdit();
+    /// Reopen the edit commitInProgressFormEdit() closed, so the user goes on
+    /// typing in the same field after a save. No-op for an empty session, or
+    /// when the Form Tool is no longer the canvas's tool or the field is no
+    /// longer there. Never throws.
+    void resumeFormEdit(const std::optional<pdfe::forms::FormEditSession>& session);
+    /// commitInProgressFormEdit() followed at once by resumeFormEdit(): for a
+    /// writer that leaves the document's pages alone (a copy written
+    /// elsewhere), where the edit can be reopened before the write.
+    void checkpointInProgressFormEdit();
+    /// hasUnsavedChanges() after commitInProgressFormEdit(): the question
+    /// "may this window go away?" must count text that is still being typed.
+    /// @p committed, when given, receives the Form Tool edit the commit
+    /// closed, so a caller whose user then CANCELS (the close prompt) can
+    /// reopen it with resumeFormEdit().
+    bool hasUnsavedChangesAfterCommittingEdits(
+        std::optional<pdfe::forms::FormEditSession>* committed = nullptr);
+    /// Form text that is typed but not committed, without committing it: the
+    /// panel's value box if it has any, else the Form Tool's edit.
+    std::optional<pdfe::forms::FormPendingEdit> uncommittedFormText() const;
+    /// Bind the autosave engine's three hooks (uncommitted-edit probe,
+    /// pre-snapshot flush, post-snapshot restore) to this window.
+    void installAutosaveHooks();
+    /// Pre-snapshot: write uncommittedFormText() into the live field so the
+    /// recovery copy carries it. NOT a commit: no undo command, the edit
+    /// stays open. Undone by restoreFormTextAfterSnapshot().
+    void writeUncommittedFormTextForSnapshot();
+    void restoreFormTextAfterSnapshot();
+    /// The write half of onSaveWithEncryption(), after its two dialogs.
+    void writeEncryptedCopy(const pdfe::encryption::EncryptionSettings& settings,
+                            const QString& fileName);
+    /// Enable form JavaScript on the current document when the setting asks
+    /// for it, and install the document-event callback (willSave / didSave /
+    /// willClose). Both attach to the Document OBJECT, so they are redone for
+    /// every new one: openFile() and rebindDocumentHoldersAfterReplace().
+    void bindJavaScriptToCurrentDocument();
     /// GitHub #372 — record + surface a signing error. Routes to
     /// QMessageBox::critical in production; under the test seam's
     /// suppressErrorDialogs it records the text (lastSigningErrorForTesting)
@@ -1303,7 +1391,7 @@ private slots:
     void onImportFormData();
     void onResetForm();
     void onFlattenForm();
-    void onFormFieldSelected(int widgetIndex);
+    void onFormFieldSelected(int pageIndex, int widgetIndex);
     void onFormFieldDeselected();
     void onFormFieldValueChanged(pdfe::forms::FormFieldData data);
     /// Bug 3 / GitHub #460 (pipeline form-reconcile): the ONE handler for a
@@ -1326,6 +1414,13 @@ private slots:
     void onInsertPagesFromFile();
     void onExtractPages();
     void onPageMoved(int fromIndex, int toIndex);
+    // GitHub #517: ask before a page operation on a signed document
+    // (ui/SignedChangeGuard.h). True = go ahead. A Proceed also marks the
+    // signed file as Save-As-only for this document.
+    bool confirmSignedPageChange();
+    // GitHub #517: true when saving to @p target would overwrite the signed
+    // file a page operation was consented for (see signedOriginalPath_).
+    bool saveWouldOverwriteSignedOriginal(const QString& target) const;
     // preserveCommandPages: when true, refresh caches/panels after a structural
     // change WITHOUT clearing commandPages_. The ordinary File>Save path uses
     // this so the pages that saveWithCommandPageRebind() re-resolved (and the
@@ -1545,6 +1640,10 @@ private:
     // or close. checkForRecoverableSessions() runs once at startup to offer
     // recovery of any session that did not exit cleanly.
     std::unique_ptr<pdfe::core::AutosaveManager> autosaveManager_;
+    // Counted by the document-event callback (documentEventCountForTesting).
+    // Shared with the callback rather than reached through `this`: the
+    // callback also fires from the Document's destructor.
+    std::shared_ptr<int> documentEventCount_ = std::make_shared<int>(0);
     void checkForRecoverableSessions();
 
     /// Append @p what to the file named by PDFE_RECOVERY_TRACE, if set.
@@ -1766,6 +1865,16 @@ private:
 
     // Pages kept alive for commands in the undo stack
     std::vector<std::unique_ptr<pdfe::core::Page>> commandPages_;
+
+    // DCA 0134. The field value writeUncommittedFormTextForSnapshot()
+    // replaced for the duration of one recovery snapshot, to be put back by
+    // restoreFormTextAfterSnapshot(). Engaged only between the two.
+    struct SnapshotFieldRestore {
+        int pageIndex = -1;
+        int widgetIndex = -1;
+        std::string value;
+    };
+    std::optional<SnapshotFieldRestore> snapshotFieldRestore_;
 
     // Clipboard-pasted images, materialised to temp PNGs that
     // InsertImageCommand::redo() re-reads BY PATH after every undo/redo.
@@ -2559,6 +2668,13 @@ private:
     // changes made via TextEditToolBar and flushes them through
     // AlignmentInjector at save time.
     std::unique_ptr<pdfe::reflow::AlignmentPipeline> alignmentPipeline_;
+
+    // GitHub #517: the signed file a page operation was consented for, and the
+    // Document it was consented on. While both still apply, File > Save goes
+    // to Save As and Save As refuses that name, so the signed file is never
+    // overwritten. Cleared by closeDocument().
+    const pdfe::core::Document* signedOriginalDocument_ = nullptr;
+    QString signedOriginalPath_;
 
     // App settings and recent files
     std::unique_ptr<pdfe::app::AppSettings> appSettings_;

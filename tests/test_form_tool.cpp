@@ -81,7 +81,14 @@ TEST_F(FormToolTest, ClickToSelectTextField) {
     QPointF center = fieldData.rect.center();
 
     bool selected = false;
-    tool->fieldSelected = [&selected](int) { selected = true; };
+    int selectedPage = -1;
+    int selectedIndex = -1;
+    // DCA 0133: the selection carries the page the tool is bound to.
+    tool->fieldSelected = [&](int pageIndex, int widgetIndex) {
+        selected = true;
+        selectedPage = pageIndex;
+        selectedIndex = widgetIndex;
+    };
 
     QMouseEvent event(QEvent::MouseButtonPress, QPointF(0, 0),
                       Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
@@ -89,6 +96,8 @@ TEST_F(FormToolTest, ClickToSelectTextField) {
 
     EXPECT_TRUE(selected);
     EXPECT_EQ(tool->selectedFieldIndex(), textIdx);
+    EXPECT_EQ(selectedPage, page->index());
+    EXPECT_EQ(selectedIndex, textIdx);
 }
 
 TEST_F(FormToolTest, ClickCheckboxToggles) {
@@ -383,6 +392,20 @@ TEST_F(FormToolTest, ClickSignatureFieldEmitsActivation_Issue328) {
 // exit path — Esc — exactly as the new design intends: sticky place, Esc to
 // exit, then interaction-mode clicks select/activate. Gate #2 (the re-click
 // swallow) is untouched by phase-9 and is still asserted in step (6).
+//
+// UPDATED AGAIN FOR DCA 0136 (2026-11-29). This test places a SIGNATURE field,
+// and a Signature field is now the one type whose placement leaves creation
+// mode by itself: a user signed and then added a second signature field by
+// accident because the tool was still armed. Steps (3) and (4) therefore
+// assert, for Signature, what #369 originally asserted: the placement exits
+// creation mode and notifies the UI, once, and the click in step (5) reaches
+// the signing activation with no Esc in between. The phase-9 assertions this
+// test used to make ("stays armed", "no notification", "Esc exits and
+// notifies") are not dropped: they are held for a sticky type by
+// StickyPlacement_ToolStaysArmedAfterOnePlacement and by
+// StickyPlacement_EscAfterAPlacementExitsAndNotifies below, which was added
+// with this change and carries the Esc assertions over unchanged. The test
+// keeps its name so its history stays findable.
 TEST_F(FormToolTest,
        StickyPlacementStaysArmed_ExplicitExitRestoresClickActivation_Issue369) {
     ASSERT_NE(document, nullptr) << "test_form.pdf not loaded";
@@ -403,8 +426,8 @@ TEST_F(FormToolTest,
         createdWidget = manager->createFormField(page.get(), type, rect,
                                                  "Issue369SigField");
     };
-    bool exitedCallbackFired = false;
-    tool->creationModeExited = [&]() { exitedCallbackFired = true; };
+    int exitNotifications = 0;
+    tool->creationModeExited = [&]() { ++exitNotifications; };
 
     // (2) Press/drag/release to place the field. PREMISE: the press really
     // went down the creation (rubber-band) branch — creation mode was armed.
@@ -426,27 +449,25 @@ TEST_F(FormToolTest,
     ASSERT_GE(createdWidget, 0) << "the drag must have created the field";
     ASSERT_EQ(createdType, pdfe::forms::FormFieldType::Signature);
 
-    // (3) PHASE-9 STICKY MECHANISM: the tool STAYS armed after a placement, and
-    // DID NOT notify the UI — so the toolbar action stays checked and the next
-    // drag would place another field. (Pre-phase-9 this asserted the opposite:
-    // auto-exit + exitedCallbackFired.)
-    EXPECT_TRUE(tool->isCreationMode())
-        << "bug 10: placement is sticky — the tool stays armed after a placement";
-    EXPECT_EQ(tool->creationFieldType(), pdfe::forms::FormFieldType::Signature)
-        << "bug 10: the armed field type is unchanged after a placement";
-    EXPECT_FALSE(exitedCallbackFired)
-        << "bug 10: a placement must NOT fire creationModeExited (no auto-exit)";
+    // (3) DCA 0136: placing a SIGNATURE field leaves creation mode and notifies
+    // the UI exactly once, so the toolbar action unchecks and the next drag
+    // places nothing. (Phase-9 asserted the opposite here for every type; for
+    // the sticky types that is still asserted, see the note above the test.)
+    EXPECT_FALSE(tool->isCreationMode())
+        << "DCA 0136: placing a Signature field must leave creation mode";
+    EXPECT_EQ(tool->creationFieldType(), pdfe::forms::FormFieldType::Unknown)
+        << "DCA 0136: no field type stays armed after a Signature placement";
+    EXPECT_EQ(exitNotifications, 1)
+        << "DCA 0136: the placement must fire creationModeExited exactly once";
 
-    // (4) EXPLICIT EXIT restores #369 reachability: Esc leaves creation mode and
-    // notifies the UI (so the toolbar action unchecks). This is the user action
-    // that trades the sticky rubber-band for interaction-mode selection.
+    // (4) Esc after that is not a second exit: nothing is armed, so the UI is
+    // not notified again and the tool stays in interaction mode.
     QKeyEvent esc(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
     tool->onKeyPress(&esc);
     EXPECT_FALSE(tool->isCreationMode())
-        << "GitHub #369 (via explicit exit): Esc must leave creation mode";
-    EXPECT_TRUE(exitedCallbackFired)
-        << "GitHub #369 (via explicit exit): the UI must be notified so the "
-           "toolbar action unchecks";
+        << "GitHub #369: Esc must leave the tool in interaction mode";
+    EXPECT_EQ(exitNotifications, 1)
+        << "Esc with nothing armed must not notify the UI a second time";
 
     int activations = 0;
     int gotPage = -1, gotWidget = -1;
@@ -471,9 +492,9 @@ TEST_F(FormToolTest,
     QPointF center = fieldData.rect.center();
 
     // (5) First click on the placed field: must reach the #328 activation —
-    // pre-fix this press re-entered the rubber-band branch instead. After the
-    // explicit Esc exit above, the tool is in interaction mode, so this click
-    // hit-tests and selects/activates the field (the #369 reachability property).
+    // pre-fix this press re-entered the rubber-band branch instead. The
+    // placement itself left creation mode (step 3), so this click hit-tests
+    // and selects/activates the field (the #369 reachability property).
     QMouseEvent click1(QEvent::MouseButtonPress, QPointF(0, 0),
                        Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
     tool->onMousePress(&click1, 0, center);
@@ -577,6 +598,37 @@ TEST_F(FormToolTest, StickyPlacement_TwoConsecutivePlacementsBothCreate) {
         << "bug 10: two consecutive sticky placements must create two fields";
     EXPECT_TRUE(tool->isCreationMode())
         << "bug 10: the tool is still armed after the second placement";
+}
+
+// Explicit exit via Esc after a sticky placement: creation mode is left and the
+// UI is notified so the toolbar action unchecks. These are the assertions the
+// GitHub #369 test above made for a Signature field until DCA 0136 took
+// Signature out of sticky placement; they are kept here for a sticky type.
+TEST_F(FormToolTest, StickyPlacement_EscAfterAPlacementExitsAndNotifies) {
+    ASSERT_NE(document, nullptr) << "test_form.pdf not loaded";
+
+    tool->setCreationFieldType(pdfe::forms::FormFieldType::Text);
+    bool exitedCallbackFired = false;
+    tool->creationModeExited = [&]() { exitedCallbackFired = true; };
+
+    int w = placeFieldViaDrag(tool.get(), manager.get(), page.get(),
+                              QRectF(72, 72, 120, 24), "StickyEsc");
+    ASSERT_GE(w, 0);
+    EXPECT_TRUE(tool->isCreationMode())
+        << "bug 10: placement is sticky — the tool stays armed after a placement";
+    EXPECT_EQ(tool->creationFieldType(), pdfe::forms::FormFieldType::Text)
+        << "bug 10: the armed field type is unchanged after a placement";
+    EXPECT_FALSE(exitedCallbackFired)
+        << "bug 10: a placement must NOT fire creationModeExited (no auto-exit)";
+
+    QKeyEvent esc(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
+    tool->onKeyPress(&esc);
+    EXPECT_FALSE(tool->isCreationMode())
+        << "GitHub #369 (via explicit exit): Esc must leave creation mode";
+    EXPECT_TRUE(exitedCallbackFired)
+        << "GitHub #369 (via explicit exit): the UI must be notified so the "
+           "toolbar action unchecks";
+    tool->fieldCreated = nullptr;  // the helper's lambda captured its locals
 }
 
 // Explicit exit via a TOOL SWITCH (deactivate) also leaves creation mode and

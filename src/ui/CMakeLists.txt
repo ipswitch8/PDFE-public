@@ -2,6 +2,7 @@ add_library(pdfe_ui STATIC
     branding.qrc
     action_icons.qrc
     MainWindow.cpp
+    SignedChangeGuard.cpp    # GitHub #515 / #517: ask before changing a signed document
     PaletteIconEngine.cpp
     ThemedIconStyle.cpp      # dark-theme dock title-bar icons
     CreateCertificateDialog.cpp  # DCA 0129: create-certificate form

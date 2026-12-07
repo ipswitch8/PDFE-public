@@ -1,5 +1,7 @@
 #include "ToolbarLayoutManager.h"
 
+#include "app/SettingsStore.h"
+
 #include <QAction>
 #include <QSet>
 #include <QSettings>
@@ -20,7 +22,7 @@ constexpr const char* kKnownKey        = "known";
 
 std::unique_ptr<QSettings> openSettings(const QString& filePath) {
     if (filePath.isEmpty()) {
-        return std::make_unique<QSettings>();
+        return pdfe::app::openSettingsStore();  // default store, or PDFE_SETTINGS_PATH
     }
     return std::make_unique<QSettings>(filePath, QSettings::IniFormat);
 }

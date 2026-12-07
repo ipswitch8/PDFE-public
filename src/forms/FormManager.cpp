@@ -13,7 +13,25 @@
 #include <map>
 #include <set>
 
+#include <atomic>
+
 namespace pdfe::forms {
+
+namespace {
+// FormManager::failNextValueWriteAfterSetForTest (test seam): one-shot,
+// consumed by the next setFieldValue.
+std::atomic<bool> g_failNextValueWriteAfterSet{false};
+}  // namespace
+
+void FormManager::failNextValueWriteAfterSetForTest(bool armed)
+{
+    g_failNextValueWriteAfterSet.store(armed);
+}
+
+bool FormManager::valueWriteFaultArmedForTest()
+{
+    return g_failNextValueWriteAfterSet.load();
+}
 
 // Pipeline b3d7f942 phase-1 remediation (GAP-16 AC3): per-widget Tx reset
 // logic extracted into a named function with external linkage so that a
@@ -770,6 +788,13 @@ std::string FormManager::setFieldValue(const pdfe::core::Page* page, int widgetI
             // /MaxLen (computed above, outside this fz_try region).
             pdf_set_field_value(ctx, pdfDoc, fieldObj, stored.c_str(), 1);
 
+            // Test seam (failNextValueWriteAfterSetForTest): the value is
+            // written, the appearance is not.
+            if (g_failNextValueWriteAfterSet.exchange(false)) {
+                fz_throw(ctx, FZ_ERROR_GENERIC,
+                         "injected failure after the field value was written");
+            }
+
             // F15 / PDF-42: regenerate the widget's appearance stream so the
             // new value is actually VISIBLE. Without this the value lives only
             // in /V and the form renders with the OLD (or no) text in any
@@ -1149,7 +1174,102 @@ void bakePageWidgets(fz_context* ctx, pdf_page* page)
     }
 }
 
+// DCA 0135. Fully qualified names of EVERY node under @p nodes that has a /T,
+// non-terminal ones included. walkAcroFormFields above visits terminal fields
+// only, which is right for a calculation order and wrong for "is this name
+// taken". @p seen holds the object numbers already visited and @p depth is
+// capped, so a /Kids array that loops back on itself ends the walk.
+void collectFieldTreeNames(fz_context* ctx, pdf_obj* nodes, const std::string& prefix,
+                           int depth, std::set<int>& seen, std::vector<std::string>& out)
+{
+    constexpr int kMaxDepth = 64;
+    if (!nodes || !pdf_is_array(ctx, nodes) || depth > kMaxDepth) return;
+    const int n = pdf_array_len(ctx, nodes);
+    for (int i = 0; i < n; ++i) {
+        pdf_obj* node = pdf_array_get(ctx, nodes, i);
+        if (!node || !pdf_is_dict(ctx, node)) continue;
+        const int num = pdf_to_num(ctx, node);
+        if (num > 0 && !seen.insert(num).second) continue;
+        std::string name = prefix;
+        if (pdf_obj* t = pdf_dict_get(ctx, node, PDF_NAME(T))) {
+            const char* s = pdf_to_text_string(ctx, t);
+            if (s && *s) {
+                if (!name.empty()) name += ".";
+                name += s;
+                out.push_back(name);
+            }
+        }
+        collectFieldTreeNames(ctx, pdf_dict_get(ctx, node, PDF_NAME(Kids)), name,
+                              depth + 1, seen, out);
+    }
+}
+
 } // namespace
+
+std::vector<std::string> FormManager::usedFieldNames(const pdfe::core::Document* doc)
+{
+    std::vector<std::string> out;
+    if (!doc) return out;
+    pImpl->context->execute([&](fz_context* ctx) {
+        pdf_document* pdoc = pdf_document_from_fz_document(ctx, doc->fzDocument());
+        if (!pdoc) return;
+
+        // 1. The field tree, every level.
+        pdf_obj* root = pdf_dict_get(ctx, pdf_trailer(ctx, pdoc), PDF_NAME(Root));
+        pdf_obj* acroForm = root ? pdf_dict_get(ctx, root, PDF_NAME(AcroForm)) : nullptr;
+        if (acroForm) {
+            std::set<int> seen;
+            collectFieldTreeNames(ctx, pdf_dict_get(ctx, acroForm, PDF_NAME(Fields)), "", 0,
+                                  seen, out);
+        }
+
+        // 2. Every widget on every page, read from the page dictionaries (no
+        // page is loaded or rendered for this).
+        const int pages = pdf_count_pages(ctx, pdoc);
+        for (int p = 0; p < pages; ++p) {
+            pdf_obj* pageObj = pdf_lookup_page_obj(ctx, pdoc, p);
+            pdf_obj* annots = pdf_dict_get(ctx, pageObj, PDF_NAME(Annots));
+            if (!annots || !pdf_is_array(ctx, annots)) continue;
+            const int n = pdf_array_len(ctx, annots);
+            for (int i = 0; i < n; ++i) {
+                pdf_obj* annot = pdf_array_get(ctx, annots, i);
+                if (!annot || !pdf_name_eq(ctx, pdf_dict_get(ctx, annot, PDF_NAME(Subtype)),
+                                           PDF_NAME(Widget))) {
+                    continue;
+                }
+                // pdf_load_field_name allocates. Nothing between the call and
+                // fz_free can raise a MuPDF error; a failed emplace_back is a
+                // C++ exception and would leak this one string.
+                char* qualified = pdf_load_field_name(ctx, annot);
+                if (qualified) {
+                    if (*qualified) out.emplace_back(qualified);
+                    fz_free(ctx, qualified);
+                }
+            }
+        }
+    });
+    return out;
+}
+
+std::string FormManager::unusedFieldName(const pdfe::core::Document* doc,
+                                         const std::string& base, bool bareBaseFirst)
+{
+    if (base.empty() || base.find('.') != std::string::npos) {
+        throw std::invalid_argument("Field name base must be non-empty and contain no '.'");
+    }
+    const std::vector<std::string> names = usedFieldNames(doc);
+    const std::set<std::string> used(names.begin(), names.end());
+    if (bareBaseFirst && used.find(base) == used.end()) {
+        return base;
+    }
+    // Only used.size() candidates can be taken, so this ends.
+    for (unsigned long long n = bareBaseFirst ? 2 : 1;; ++n) {
+        std::string candidate = base + std::to_string(n);
+        if (used.find(candidate) == used.end()) {
+            return candidate;
+        }
+    }
+}
 
 std::vector<std::string> FormManager::listFieldNames(const pdfe::core::Document* doc)
 {

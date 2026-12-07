@@ -111,6 +111,25 @@ public:
         const RedactionApplyOptions& options = {}
     );
 
+    /// Image content under the document's current marks that applying them
+    /// would NOT remove: images inside a tiling pattern, a soft-mask group or
+    /// a Type 3 glyph (GitHub #455), and redacted image XObjects that another
+    /// placement also draws (GitHub #456). Only marks whose image method is not
+    /// None count. Read-only; applyAllRedactions calls it before it applies
+    /// and puts the answer in RedactionApplyResult::unredacted.
+    std::vector<UnredactedContent> findUnredactableContent(
+        pdfe::core::Document* document,
+        const RedactionApplyOptions& options = {}
+    );
+
+    /// Test seam (GitHub #455): called with the page index at the start of
+    /// each page's check in findUnredactableContent, inside its guarded
+    /// region; a hook that throws makes that page's check fail, which must be
+    /// reported as UnredactedContent::Kind::NotChecked. Returns the previous
+    /// hook. nullptr (the default) in production.
+    using UnredactableCheckHook = void (*)(int pageIndex);
+    static UnredactableCheckHook setUnredactableCheckHookForTesting(UnredactableCheckHook hook);
+
     /// Apply all redaction marks across all pages.
     /// Permanently removes content — NOT undoable.
     RedactionApplyResult applyAllRedactions(

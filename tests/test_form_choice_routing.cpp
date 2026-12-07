@@ -55,6 +55,7 @@
 #include "forms/FormFieldData.h"
 #include "ui/FormFieldPropertiesPanel.h"
 #include "ui/MainWindow.h"
+#include "ui/PdfCanvas.h"
 
 #include <QAction>
 #include <QFileInfo>
@@ -71,6 +72,12 @@ namespace {
 // ListBox named "Interests" with 5 options (confirmed by enumerating every
 // fixture's widgets). `test_form_commands.cpp` already uses the same PDF.
 const char* kFormFixture = "tests/fixtures/test_form.pdf";
+
+// The page the list box is on. DCA 0133: the panel's payload carries the page
+// of its field (FormManager stamps it), and onFormFieldValueChanged commits on
+// THAT page; it no longer substitutes the canvas's current page for a payload
+// that names none. A hand-built payload has to say what the real one says.
+constexpr int kListBoxPage = 0;
 
 QString fixturePath()
 {
@@ -101,6 +108,12 @@ protected:
             << "FormFieldPropertiesPanel not found by objectName; if it was "
                "renamed, this test is no longer driving the real dispatch";
 
+        // firstListBoxForTesting() and committedSelectionForTesting() read the
+        // canvas's current page; the payload below names kListBoxPage. They
+        // must be the same page or the test edits one page and reads another.
+        ASSERT_NE(window_->canvasForTesting(), nullptr);
+        ASSERT_EQ(window_->canvasForTesting()->currentPage(), kListBoxPage);
+
         listBoxIndex_ = window_->firstListBoxForTesting(2);
         ASSERT_GE(listBoxIndex_, 0)
             << "no ListBox with >= 2 options on page 0 of " << kFormFixture
@@ -123,6 +136,7 @@ pdfe::forms::FormFieldData makeListBoxEdit(int widgetIndex,
                                            const std::string& firstOptionText)
 {
     pdfe::forms::FormFieldData data;
+    data.pageIndex = kListBoxPage;
     data.widgetIndex = widgetIndex;
     data.type = pdfe::forms::FormFieldType::ListBox;
     data.isEditable = false;

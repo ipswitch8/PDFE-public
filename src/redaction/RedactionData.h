@@ -85,6 +85,36 @@ struct RedactionApplyOptions {
     bool fullSanitize = false;
 };
 
+/// Image content under a redaction mark that applying the mark does NOT remove
+/// (GitHub #455, GitHub #456). Found before the apply, while the marks still
+/// exist, and reported afterwards. It is never described as removed.
+///
+/// MuPDF's redaction filter (pdf_redact_page) reaches images drawn on the page
+/// and inside Form XObjects. It does not recurse into a tiling pattern, the
+/// transparency group of an ExtGState soft mask, or a Type 3 glyph, so an image
+/// drawn only there stays in the file (#455). And a redacted image XObject that
+/// is drawn by another placement too keeps its original pixels at that other
+/// placement, by design (#456).
+struct UnredactedContent {
+    enum class Kind {
+        TilingPatternImage,  ///< an image inside a tiling pattern (PatternType 1)
+        SoftMaskGroupImage,  ///< an image inside an ExtGState /SMask /G group
+        Type3GlyphImage,     ///< an image drawn by a Type 3 glyph
+        SharedImage,         ///< a redacted image XObject that other placements still draw
+        NotChecked,          ///< the check itself failed on this page
+    };
+    Kind kind = Kind::TilingPatternImage;
+    int pageIndex = -1;           ///< 0-based page that carries the mark
+    int imageObject = 0;          ///< SharedImage: the image XObject's object number
+    int otherPlacements = 0;      ///< SharedImage: placements that keep the original image
+    std::vector<int> otherPages;  ///< SharedImage: 0-based pages of those placements, sorted
+    std::string detail;           ///< NotChecked: why
+};
+
+/// One line for the user, naming the page(s) and placement(s). It says what
+/// was NOT removed; it never says the content was removed.
+std::string describeUnredactedContent(const UnredactedContent& u);
+
 /// Result of applying redactions.
 struct RedactionApplyResult {
     bool success = false;
@@ -92,6 +122,9 @@ struct RedactionApplyResult {
     int pagesAffected = 0;
     std::string errorMessage;
     bool documentRewritten = false;
+    /// Content under the marks that this apply could not remove (GitHub #455,
+    /// GitHub #456). Empty when everything under the marks was reachable.
+    std::vector<UnredactedContent> unredacted;
 };
 
 /// Result of verifying redaction application.

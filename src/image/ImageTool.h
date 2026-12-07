@@ -49,6 +49,12 @@ public:
     /// Index of the page the tool is bound to, or -1 when it has none.
     int pageIndex() const;
 
+    /// DCA 0132 test accessors: the raw Page / Document the tool reads from.
+    /// The tool owns neither, so a test asks for them to prove a document
+    /// replacement did not leave the tool on the old ones.
+    const pdfe::core::Page* pageForTesting() const;
+    const pdfe::core::Document* documentForTesting() const;
+
     /// Handle mouse events (called by PdfCanvas). @p pdfPos is in fitz device
     /// space — Y-down, origin at the page's TOP-left, points — the space
     /// CoordinateTransform::screenToPdf produces and the enumerated

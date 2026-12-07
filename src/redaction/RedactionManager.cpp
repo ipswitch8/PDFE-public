@@ -11,6 +11,7 @@
 // leaving the header included would keep the path-based primitive exactly one
 // already-present #include away from being reached for again.
 #include "core/Error.h"
+#include "image/ImagePlacementScanner.h"
 
 #include <mupdf/fitz.h>
 #include <mupdf/pdf.h>
@@ -22,6 +23,8 @@
 #include <filesystem>
 #include <system_error>
 #include <set>
+#include <utility>
+#include <atomic>
 
 namespace pdfe::redaction {
 
@@ -859,6 +862,445 @@ bool RedactionManager::flattenAnnotations(pdfe::core::Document* document) {
     return baked;
 }
 
+// ===========================================================================
+// GitHub #455 / GitHub #456 — content under a mark that the apply cannot remove
+// ===========================================================================
+//
+// Found BEFORE the apply, while the marks exist, and reported afterwards (the
+// caller shows it to the user). Nothing here changes the document.
+//
+// #455. MuPDF's redaction filter reaches images drawn in the page content and
+// inside Form XObjects. It does not recurse into a tiling pattern, the
+// transparency group of an ExtGState soft mask, or a Type 3 glyph. The page is
+// run through a recording device: an image that arrives between begin_tile and
+// end_tile, between begin_mask and end_mask, or that is drawn by a Type 3
+// glyph whose procedure paints an image, and that lies under an
+// image-redacting mark, is reported. For a tile the region tested is the area
+// the pattern FILLS on the page (it repeats), not the one cell.
+//
+// #456. Every image placement in the document is listed with
+// placement::scanPage (Form XObjects followed). An image XObject with a
+// placement under an image-redacting mark that ALSO has a placement under no
+// such mark keeps its original pixels there, by design.
+//
+// The device keeps only plain C data (fixed arrays, a borrowed pointer to the
+// mark rectangles): its callbacks run inside MuPDF's setjmp/longjmp regions,
+// where a C++ exception or destructor must never be needed.
+
+namespace {
+
+constexpr int kMaxTileDepth = 32;
+
+struct UnreachableImageDevice {
+    fz_device super;
+    const fz_rect* marks;
+    int markCount;
+    fz_rect tiles[kMaxTileDepth];  // areas of the open tiles (outermost first)
+    int tileDepth;
+    int maskDepth;
+    int inTile;
+    int inMask;
+    int inType3;
+    int budget;  // kScanBudget at the start of the page
+};
+
+int hitsMark(const UnreachableImageDevice* d, fz_rect r)
+{
+    if (fz_is_empty_rect(r)) return 0;
+    for (int i = 0; i < d->markCount; ++i) {
+        if (!fz_is_empty_rect(fz_intersect_rect(r, d->marks[i]))) return 1;
+    }
+    return 0;
+}
+
+void noteImage(fz_context*, fz_device* dev, fz_matrix ctm)
+{
+    auto* d = reinterpret_cast<UnreachableImageDevice*>(dev);
+    if (d->tileDepth > 0) {
+        if (hitsMark(d, d->tiles[0])) d->inTile = 1;
+    } else if (d->maskDepth > 0) {
+        if (hitsMark(d, fz_transform_rect(fz_unit_rect, ctm))) d->inMask = 1;
+    }
+}
+
+void devFillImage(fz_context* ctx, fz_device* dev, fz_image*, fz_matrix ctm, float, fz_color_params)
+{
+    noteImage(ctx, dev, ctm);
+}
+
+void devFillImageMask(fz_context* ctx, fz_device* dev, fz_image*, fz_matrix ctm, fz_colorspace*,
+                      const float*, float, fz_color_params)
+{
+    noteImage(ctx, dev, ctm);
+}
+
+void devClipImageMask(fz_context* ctx, fz_device* dev, fz_image*, fz_matrix ctm, fz_rect)
+{
+    noteImage(ctx, dev, ctm);
+}
+
+int devBeginTile(fz_context*, fz_device* dev, fz_rect area, fz_rect, float, float, fz_matrix, int, int)
+{
+    auto* d = reinterpret_cast<UnreachableImageDevice*>(dev);
+    if (d->tileDepth < kMaxTileDepth) d->tiles[d->tileDepth] = area;
+    ++d->tileDepth;
+    return 0;  // not cached: run the cell's content, so its images are seen
+}
+
+void devEndTile(fz_context*, fz_device* dev)
+{
+    auto* d = reinterpret_cast<UnreachableImageDevice*>(dev);
+    if (d->tileDepth > 0) --d->tileDepth;
+}
+
+void devBeginMask(fz_context*, fz_device* dev, fz_rect, int, fz_colorspace*, const float*, fz_color_params)
+{
+    ++reinterpret_cast<UnreachableImageDevice*>(dev)->maskDepth;
+}
+
+void devEndMask(fz_context*, fz_device* dev, fz_function*)
+{
+    auto* d = reinterpret_cast<UnreachableImageDevice*>(dev);
+    if (d->maskDepth > 0) --d->maskDepth;
+}
+
+bool isDelim(unsigned char c)
+{
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' || c == 0 || c == '(' || c == ')' ||
+           c == '<' || c == '>' || c == '[' || c == ']' || c == '{' || c == '}' || c == '/' || c == '%';
+}
+
+// `budget` bounds the work for one page: each Do resolved and each form
+// looked into spends one. A crafted chain of image-free forms with many Do's
+// each would otherwise be rescanned exponentially (security-audit, phase 2).
+// Running out answers "draws an image": the safe error for this warning.
+constexpr int kScanBudget = 20000;
+
+int xobjectDrawsImage(fz_context* ctx, pdf_obj* xobj, int depth, int* budget);
+
+// Does this content (a Type 3 glyph procedure or a form's stream) paint an
+// image: an inline image (BI), or a Do of an image XObject or of a form that
+// paints one? A Do whose name cannot be resolved counts as an image: for a
+// warning about content that may survive redaction, the safe error is to warn.
+int contentDrawsImage(fz_context* ctx, const unsigned char* p, size_t n, pdf_obj* res, int depth, int* budget)
+{
+    const unsigned char* name = nullptr;
+    size_t nameLen = 0;
+    size_t i = 0;
+    while (i < n) {
+        const unsigned char c = p[i];
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' || c == 0) { ++i; continue; }
+        if (c == '%') { while (i < n && p[i] != '\r' && p[i] != '\n') ++i; continue; }
+        if (c == '/') {
+            const size_t s = ++i;
+            while (i < n && !isDelim(p[i])) ++i;
+            name = p + s;
+            nameLen = i - s;
+            continue;
+        }
+        if (c == '(') {
+            int nest = 0;
+            for (; i < n; ++i) {
+                if (p[i] == '\\') { ++i; continue; }
+                if (p[i] == '(') ++nest;
+                else if (p[i] == ')' && --nest == 0) { ++i; break; }
+            }
+            name = nullptr;
+            continue;
+        }
+        if (c == '<' && i + 1 < n && p[i + 1] != '<') {
+            while (i < n && p[i] != '>') ++i;
+            ++i;
+            name = nullptr;
+            continue;
+        }
+        if (isDelim(c)) { ++i; name = nullptr; continue; }
+        const size_t s = i;
+        while (i < n && !isDelim(p[i])) ++i;
+        const size_t len = i - s;
+        if (len == 2 && p[s] == 'B' && p[s + 1] == 'I') return 1;
+        if (len == 2 && p[s] == 'D' && p[s + 1] == 'o') {
+            if (--*budget <= 0) return 1;
+            if (!name) return 1;
+            char key[128];
+            if (nameLen >= sizeof key) return 1;
+            std::memcpy(key, name, nameLen);
+            key[nameLen] = 0;
+            pdf_obj* xo = pdf_dict_gets(ctx, pdf_dict_get(ctx, res, PDF_NAME(XObject)), key);
+            if (!xo) return 1;
+            if (xobjectDrawsImage(ctx, xo, depth + 1, budget)) return 1;
+        }
+        name = nullptr;
+    }
+    return 0;
+}
+
+int xobjectDrawsImage(fz_context* ctx, pdf_obj* xobj, int depth, int* budget)
+{
+    if (depth > 8 || --*budget <= 0) return 1;
+    if (pdf_name_eq(ctx, pdf_dict_get(ctx, xobj, PDF_NAME(Subtype)), PDF_NAME(Image))) return 1;
+    if (!pdf_name_eq(ctx, pdf_dict_get(ctx, xobj, PDF_NAME(Subtype)), PDF_NAME(Form))) return 0;
+    if (pdf_mark_obj(ctx, xobj)) return 0;  // a cycle: already being looked at
+    int found = 0;
+    fz_buffer* buf = nullptr;
+    fz_var(buf);
+    fz_try(ctx) {
+        buf = pdf_load_stream(ctx, xobj);
+        unsigned char* data = nullptr;
+        const size_t len = fz_buffer_storage(ctx, buf, &data);
+        found = contentDrawsImage(ctx, data, len, pdf_dict_get(ctx, xobj, PDF_NAME(Resources)), depth, budget);
+    }
+    fz_always(ctx) {
+        fz_drop_buffer(ctx, buf);
+        pdf_unmark_obj(ctx, xobj);
+    }
+    fz_catch(ctx) fz_rethrow(ctx);
+    return found;
+}
+
+int type3GlyphDrawsImage(fz_context* ctx, fz_font* font, int gid, int* budget)
+{
+    if (!font->t3procs || gid < 0 || gid >= 256 || !font->t3procs[gid]) return 0;
+    unsigned char* data = nullptr;
+    const size_t len = fz_buffer_storage(ctx, font->t3procs[gid], &data);
+    return contentDrawsImage(ctx, data, len, static_cast<pdf_obj*>(font->t3resources), 0, budget);
+}
+
+void noteText(fz_context* ctx, fz_device* dev, const fz_text* text, const fz_stroke_state* stroke,
+              fz_matrix ctm)
+{
+    auto* d = reinterpret_cast<UnreachableImageDevice*>(dev);
+    if (d->inType3) return;
+    for (const fz_text_span* span = text->head; span; span = span->next) {
+        if (!span->font || !span->font->t3procs) continue;
+        for (int i = 0; i < span->len; ++i) {
+            if (type3GlyphDrawsImage(ctx, span->font, span->items[i].gid, &d->budget)) {
+                if (hitsMark(d, fz_bound_text(ctx, text, stroke, ctm))) d->inType3 = 1;
+                return;
+            }
+        }
+    }
+}
+
+void devFillText(fz_context* ctx, fz_device* dev, const fz_text* text, fz_matrix ctm, fz_colorspace*,
+                 const float*, float, fz_color_params)
+{
+    noteText(ctx, dev, text, nullptr, ctm);
+}
+
+void devStrokeText(fz_context* ctx, fz_device* dev, const fz_text* text, const fz_stroke_state* stroke,
+                   fz_matrix ctm, fz_colorspace*, const float*, float, fz_color_params)
+{
+    noteText(ctx, dev, text, stroke, ctm);
+}
+
+void devClipText(fz_context* ctx, fz_device* dev, const fz_text* text, fz_matrix ctm, fz_rect)
+{
+    noteText(ctx, dev, text, nullptr, ctm);
+}
+
+void devClipStrokeText(fz_context* ctx, fz_device* dev, const fz_text* text, const fz_stroke_state* stroke,
+                       fz_matrix ctm, fz_rect)
+{
+    noteText(ctx, dev, text, stroke, ctm);
+}
+
+void devIgnoreText(fz_context* ctx, fz_device* dev, const fz_text* text, fz_matrix ctm)
+{
+    noteText(ctx, dev, text, nullptr, ctm);
+}
+
+struct PlacedImage {
+    int page;
+    int object;
+    bool underMark;
+};
+
+}  // namespace
+
+std::string describeUnredactedContent(const UnredactedContent& u)
+{
+    const std::string page =
+        u.pageIndex < 0 ? std::string("Document: ") : "Page " + std::to_string(u.pageIndex + 1) + ": ";
+    switch (u.kind) {
+        case UnredactedContent::Kind::TilingPatternImage:
+            return page + "an image inside a tiling pattern under a redaction mark was NOT removed "
+                          "(redaction does not reach into patterns).";
+        case UnredactedContent::Kind::SoftMaskGroupImage:
+            return page + "an image inside a soft-mask group under a redaction mark was NOT removed "
+                          "(redaction does not reach into soft masks).";
+        case UnredactedContent::Kind::Type3GlyphImage:
+            return page + "an image drawn by a Type 3 font glyph under a redaction mark was NOT removed "
+                          "(redaction does not reach into Type 3 glyphs).";
+        case UnredactedContent::Kind::SharedImage: {
+            std::string pages;
+            for (size_t i = 0; i < u.otherPages.size(); ++i) {
+                if (i) pages += ", ";
+                pages += std::to_string(u.otherPages[i] + 1);
+            }
+            return page + "the redacted image (object " + std::to_string(u.imageObject) + ") is also drawn at " +
+                   std::to_string(u.otherPlacements) + " other placement(s) on page(s) " + pages +
+                   "; those placements still show the ORIGINAL, unredacted image.";
+        }
+        case UnredactedContent::Kind::NotChecked:
+            return page + "content under the redaction marks could not be checked for images inside patterns, "
+                          "soft masks, Type 3 glyphs or shared images (" + u.detail +
+                   "); some of it may NOT have been removed.";
+    }
+    return page + "content under a redaction mark may not have been removed.";
+}
+
+// Test seam (GitHub #455): called at the start of each page's check, inside
+// its guarded region. A hook that throws makes that page's check fail.
+static std::atomic<RedactionManager::UnredactableCheckHook>& unredactableCheckHook()
+{
+    static std::atomic<RedactionManager::UnredactableCheckHook> h{nullptr};
+    return h;
+}
+
+RedactionManager::UnredactableCheckHook
+RedactionManager::setUnredactableCheckHookForTesting(UnredactableCheckHook hook)
+{
+    return unredactableCheckHook().exchange(hook);
+}
+
+std::vector<UnredactedContent> RedactionManager::findUnredactableContent(
+    pdfe::core::Document* document,
+    const RedactionApplyOptions& options)
+{
+    namespace pl = pdfe::image::placement;
+    std::vector<UnredactedContent> out;
+    if (!document) return out;
+    const int pageCount = document->pageCount();
+    const char* token = sessionToken().c_str();
+
+    // Image-redacting marks per page, in fitz page space.
+    std::vector<std::vector<fz_rect>> marks(static_cast<size_t>(pageCount));
+    std::vector<PlacedImage> placed;
+
+    for (int pi = 0; pi < pageCount; ++pi) {
+        // The WHOLE check of a page is in one try: loading it, reading its
+        // marks and placements, and running its content. Whatever fails, the
+        // page is reported as NotChecked and the apply goes on; nothing is
+        // thrown out of applyAllRedactions, and nothing is silently dropped.
+        // The page's placements join `placed` only once its check completes.
+        std::vector<fz_rect>& pageMarks = marks[static_cast<size_t>(pi)];
+        std::vector<PlacedImage> pagePlaced;
+        int inTile = 0, inMask = 0, inType3 = 0;
+        try {
+            if (auto hook = unredactableCheckHook().load()) hook(pi);
+            std::unique_ptr<pdfe::core::Page> page = document->page(pi);
+            pdf_page* pdfPage = page ? pImpl->getPdfPage(page.get()) : nullptr;
+            if (!pdfPage) throw std::runtime_error("the page could not be loaded");
+            std::vector<pl::DoSite> sites;
+            pl::Affine pageT;
+            pImpl->context->execute([&](fz_context* ctx) {
+                for (pdf_annot* a = pdf_first_annot(ctx, pdfPage); a; a = pdf_next_annot(ctx, a)) {
+                    if (pdf_annot_type(ctx, a) != PDF_ANNOT_REDACT) continue;
+                    if (markRedactOptions(ctx, pdf_annot_obj(ctx, a), token, options).image_method ==
+                        PDF_REDACT_IMAGE_NONE)
+                        continue;
+                    pageMarks.push_back(pdf_bound_annot(ctx, a));
+                }
+                sites = pl::scanPage(ctx, pdfPage, /*recurseForms=*/true);
+                pageT = pl::pageTransform(ctx, pdfPage);
+            });
+
+            for (const pl::DoSite& s : sites) {
+                if (!s.isImage || !s.xobject) continue;
+                const pl::Affine m = pl::concat(s.ctm, pageT);
+                const QPointF c[4] = {m.apply(0, 0), m.apply(1, 0), m.apply(0, 1), m.apply(1, 1)};
+                fz_rect bb = fz_empty_rect;
+                for (const QPointF& q : c)
+                    bb = fz_include_point_in_rect(bb, fz_make_point(static_cast<float>(q.x()),
+                                                                    static_cast<float>(q.y())));
+                bool under = false;
+                for (const fz_rect& r : pageMarks)
+                    if (!fz_is_empty_rect(fz_intersect_rect(bb, r))) under = true;
+                int object = 0;
+                pImpl->context->execute([&](fz_context* ctx) { object = pdf_to_num(ctx, s.xobject); });
+                if (object > 0) pagePlaced.push_back({pi, object, under});
+            }
+
+            if (!pageMarks.empty()) {
+                // #455: run the page content through the recording device.
+                fz_page* fzPage = page->fzPage();
+                const fz_rect* markData = pageMarks.data();
+                const int markCount = static_cast<int>(pageMarks.size());
+                pImpl->context->execute([&](fz_context* ctx) {
+                    auto* dev = fz_new_derived_device(ctx, UnreachableImageDevice);
+                    dev->super.fill_image = devFillImage;
+                    dev->super.fill_image_mask = devFillImageMask;
+                    dev->super.clip_image_mask = devClipImageMask;
+                    dev->super.begin_tile = devBeginTile;
+                    dev->super.end_tile = devEndTile;
+                    dev->super.begin_mask = devBeginMask;
+                    dev->super.end_mask = devEndMask;
+                    dev->super.fill_text = devFillText;
+                    dev->super.stroke_text = devStrokeText;
+                    dev->super.clip_text = devClipText;
+                    dev->super.clip_stroke_text = devClipStrokeText;
+                    dev->super.ignore_text = devIgnoreText;
+                    dev->budget = kScanBudget;
+                    dev->marks = markData;
+                    dev->markCount = markCount;
+                    fz_try(ctx) {
+                        fz_run_page_contents(ctx, fzPage, &dev->super, fz_identity, nullptr);
+                        fz_close_device(ctx, &dev->super);
+                        inTile = dev->inTile;
+                        inMask = dev->inMask;
+                        inType3 = dev->inType3;
+                    }
+                    fz_always(ctx) fz_drop_device(ctx, &dev->super);
+                    fz_catch(ctx) fz_rethrow(ctx);
+                });
+            }
+        } catch (const std::exception& e) {
+            UnredactedContent u;
+            u.kind = UnredactedContent::Kind::NotChecked;
+            u.pageIndex = pi;
+            u.detail = e.what();
+            out.push_back(u);
+            continue;
+        }
+
+        placed.insert(placed.end(), pagePlaced.begin(), pagePlaced.end());
+        const std::pair<int, UnredactedContent::Kind> found[] = {
+            {inTile, UnredactedContent::Kind::TilingPatternImage},
+            {inMask, UnredactedContent::Kind::SoftMaskGroupImage},
+            {inType3, UnredactedContent::Kind::Type3GlyphImage},
+        };
+        for (const auto& [hit, kind] : found) {
+            if (!hit) continue;
+            UnredactedContent u;
+            u.kind = kind;
+            u.pageIndex = pi;
+            out.push_back(u);
+        }
+    }
+
+    // #456: an image XObject redacted somewhere that another placement still draws.
+    std::set<std::pair<int, int>> reported;  // (page with the mark, object)
+    for (const PlacedImage& r : placed) {
+        if (!r.underMark || reported.count({r.page, r.object})) continue;
+        reported.insert({r.page, r.object});
+        UnredactedContent u;
+        u.kind = UnredactedContent::Kind::SharedImage;
+        u.pageIndex = r.page;
+        u.imageObject = r.object;
+        std::set<int> pages;
+        for (const PlacedImage& o : placed) {
+            if (o.object != r.object || o.underMark) continue;
+            ++u.otherPlacements;
+            pages.insert(o.page);
+        }
+        if (u.otherPlacements == 0) continue;
+        u.otherPages.assign(pages.begin(), pages.end());
+        out.push_back(u);
+    }
+    return out;
+}
+
 RedactionApplyResult RedactionManager::applyAllRedactions(
     pdfe::core::Document* document,
     const RedactionApplyOptions& options
@@ -884,6 +1326,17 @@ RedactionApplyResult RedactionManager::applyAllRedactions(
     if (affectedPages.empty()) {
         result.success = true;
         return result;
+    }
+
+    // GitHub #455 / #456: what the marks cover that this apply cannot remove.
+    // Looked for NOW, while the marks still exist; reported by the caller.
+    try {
+        result.unredacted = findUnredactableContent(document, options);
+    } catch (const std::exception& e) {
+        UnredactedContent u;
+        u.kind = UnredactedContent::Kind::NotChecked;
+        u.detail = e.what();
+        result.unredacted.push_back(u);
     }
 
     // Destructive + dedup-worthy: full-rewrite with do_garbage=3 (pipeline

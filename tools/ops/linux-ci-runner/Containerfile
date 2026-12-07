@@ -50,6 +50,21 @@ RUN curl -fsSL -o /tmp/gh.tgz \
  && install -m 0755 "/tmp/gh_${GH_VERSION}_linux_amd64/bin/gh" /usr/local/bin/gh \
  && rm -rf /tmp/gh.tgz "/tmp/gh_${GH_VERSION}_linux_amd64" && gh --version | head -1
 
+# libclang for the Python guards (fz_try_raii_scan.py imports clang.cindex at
+# module scope). Installed into a plain directory, not the system site-packages,
+# because the jobs run under actions/setup-python's interpreter, which cannot see
+# /usr/lib/python3. fast-checks.yml puts PDFE_PYDEPS on PYTHONPATH when the
+# module imports there at the pinned version, and pip-installs it otherwise, so
+# an older image keeps working. Bump the pin in requirements-baked.txt and in
+# that step together.
+COPY requirements-baked.txt /tmp/requirements-baked.txt
+RUN python3 -m pip install --no-cache-dir --disable-pip-version-check \
+      --only-binary :all: --require-hashes --target /opt/pdfe-pydeps \
+      -r /tmp/requirements-baked.txt \
+ && rm /tmp/requirements-baked.txt \
+ && PYTHONPATH=/opt/pdfe-pydeps python3 -c "import clang.cindex"
+ENV PDFE_PYDEPS=/opt/pdfe-pydeps
+
 # The runner itself, owned by an unprivileged user (the runner refuses root).
 RUN useradd -m -s /bin/bash runner \
  && mkdir -p /runner && chown runner:runner /runner \

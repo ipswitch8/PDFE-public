@@ -64,6 +64,10 @@ public:
     /// Uses MuPDF's outline iterator API.
     void commit(Document* doc);
 
+    /// GitHub #501: true when a mutation has run since load() or the last
+    /// commit(). commit() is a no-op (and forces no full rewrite) when false.
+    bool hasUncommittedChanges() const;
+
     /// Retrieve a node by path (or nullptr if path is invalid).
     std::shared_ptr<BookmarkNode> nodeAt(const BookmarkPath& path) const;
 
