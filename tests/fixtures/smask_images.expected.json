@@ -1,0 +1,21 @@
+{
+  "pageCount": 1,
+  "isEncrypted": false,
+  "hasForm": false,
+  "hasForms": false,
+  "hasAnnotations": false,
+  "hasImages": true,
+  "pdfVersion": "1.7",
+  "fileSize": 2601,
+  "origin": "generated",
+  "category_tags": [
+    "no-encryption",
+    "has-images"
+  ],
+  "scripts": [],
+  "contentKind": "scanned-image-only",
+  "description": "ui-bugs-2026-12-10. Five 4x4 image XObjects with an /SMask (same-size and smaller), a gray image under a mask, an unmasked control and a 1-bit /Mask stencil, for the image-preview transparency tests. Hand-written by gen_smask_images.py; see tests/fixtures/README.md.",
+  "page_count": 1,
+  "has_xref_repair": false,
+  "fixture_type": "scanned-image-only"
+}

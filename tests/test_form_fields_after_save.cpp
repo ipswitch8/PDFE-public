@@ -63,9 +63,17 @@
 //   * switchToFormFillAt() leaves Text-field creation armed
 //     -> 1 fails: SelectToolFillsATextFieldAfterReopen.
 //   * switchToFormFillAt() also claims Signature and PushButton fields
-//     -> 2 fail: SignatureFieldKeepsTheSelectTool, PushButtonKeepsTheSelectTool.
-//     (Before the modal watchdog in expectSelectToolKeeps, the signature case
-//     HUNG in the signing dialog's exec() instead of failing.)
+//     -> PushButtonKeepsTheSelectTool fails. (Before the modal watchdog in
+//     expectSelectToolKeeps, a signature case HUNG in the signing dialog's
+//     exec() instead of failing.)
+//
+// SIGNATURE FIELDS (2026-12-10). This file used to hold
+// SignatureFieldKeepsTheSelectTool, which asserted that a Select-tool click on
+// a signature field opened nothing. That was the reported defect ("clicking
+// one has no effect"), pinned as the contract. A Select-tool click on an
+// unsigned signature field now starts the signing flow and keeps the Select
+// tool: SignatureFieldClickSignsUnderTheSelectTool below, and the fuller set in
+// test_select_tool_signs_field.cpp.
 //   * switchToFormFillAt() without its read-only check
 //     -> 1 fails: ReadOnlyTextFieldKeepsTheSelectTool.
 //   * switchToFormFillAt() leaves the field-creation toolbar visible (it moved
@@ -524,7 +532,7 @@ void expectSelectToolKeeps(const std::filesystem::path& file, const forms::FormF
 
 }  // namespace
 
-TEST(FormFieldsSelectRouting, SignatureFieldKeepsTheSelectTool)
+TEST(FormFieldsSelectRouting, SignatureFieldClickSignsUnderTheSelectTool)
 {
     if (!qApp) GTEST_SKIP() << "QApplication not available";
     QTemporaryDir tmp;
@@ -533,7 +541,31 @@ TEST(FormFieldsSelectRouting, SignatureFieldKeepsTheSelectTool)
     std::filesystem::copy_file(fixture("phase3_form_all_field_types.pdf"), work);
     const auto sig = firstFieldOfType(work, forms::FormFieldType::Signature);
     ASSERT_TRUE(sig.has_value()) << "phase3_form_all_field_types.pdf has no signature field";
-    expectSelectToolKeeps(work, *sig, "signature field");
+
+    ui::MainWindow mw;
+    mw.openFile(QString::fromStdString(work.string()));
+    settle();
+    ASSERT_NE(mw.documentForTesting(), nullptr);
+    ui::PdfCanvas* canvas = mw.canvasForTesting();
+    ASSERT_NE(dynamic_cast<annotations::SelectTool*>(canvas->currentTool()), nullptr);
+    // Enter the flow and cancel the Sign dialog through the seam: no modal.
+    ui::MainWindow::SignFlowTestInputs in;
+    in.dialogAccepted = false;
+    in.suppressErrorDialogs = true;
+    mw.setSignFlowTestInputsForTesting(in);
+
+    ASSERT_TRUE(canvas->clickByPdfCoord(0, sig->rect.center().x(), sig->rect.center().y()));
+    settle();
+    QElapsedTimer waited;
+    waited.start();
+    while (waited.elapsed() < 300) QApplication::processEvents(QEventLoop::AllEvents, 20);
+
+    EXPECT_EQ(mw.signFlowEntryCountForTesting(), 1)
+        << "a Select-tool click on an unsigned signature field did not start signing; "
+        << "feedback: " << mw.lastSignatureClickFeedbackForTesting().toStdString();
+    EXPECT_NE(dynamic_cast<annotations::SelectTool*>(canvas->currentTool()), nullptr)
+        << "signing must not switch the user's tool";
+    mw.setSignFlowTestInputsForTesting(std::nullopt);
 }
 
 TEST(FormFieldsSelectRouting, PushButtonKeepsTheSelectTool)

@@ -5,6 +5,7 @@
 #include <QPointF>
 #include <QRectF>
 #include <QCursor>
+#include <QImage>
 #include <QPainterPath>
 #include <QString>
 #include <optional>
@@ -74,7 +75,12 @@ public:
     /// "click outside deselects" rule behave exactly as before.
     void mouseDoubleClickEvent(QMouseEvent* event, QPointF pdfPos, float scale);
 
-    /// Handle key events.
+    /// Handle key events. Delete/Backspace remove the selection, Escape
+    /// deselects, and an ARROW nudges the selected image 1 pt (Shift: 10 pt;
+    /// core/ArrowNudge.h) within the page clamp, committed through
+    /// resizeRequested like a body drag, so each nudge is one undo step.
+    /// A key this tool does not act on (an arrow with nothing selected, or
+    /// mid-drag) is ignore()d so the canvas scrolls.
     void keyPressEvent(QKeyEvent* event);
 
     /// Paint selection handles and overlays.
@@ -154,6 +160,20 @@ public:
     /// captured, i.e. paint() is drawing the image at the in-progress geometry.
     bool hasLivePreviewForTest() const;
 
+    /// TEST SEAM. The pixels buildPreview() captures for the selected image
+    /// (what the live drag preview paints), captured exactly as a drag start
+    /// does (crop and flips applied). Null with no selection or when the pixels
+    /// could not be extracted.
+    QImage previewPixelsForTest();
+
+    /// The colour the canvas paints under the page (white; the High-Contrast
+    /// Base colour). paint() fills the spot a dragged image is leaving with
+    /// it before drawing the page there without the image. PdfCanvas sets it
+    /// before each paint().
+    void setPaperColour(const QColor& colour);
+    /// TEST SEAM. The colour setPaperColour last set (white by default).
+    QColor paperColourForTest() const;
+
     /// The part of the selected image that lies outside its page, in fitz
     /// page space, at the live geometry (in-progress rect and, during a
     /// rotation drag, the pending angle). paint() shades exactly this region
@@ -212,8 +232,17 @@ inline constexpr char kImageOverflowCropTooltip[] =
 /// placement's rotation (PageImageInfo convention). The edge opposite the
 /// handle stays put on screen; width and height never drop below 10 pt
 /// (GitHub #433). ImageTool's resize path uses exactly this before clamping.
+///
+/// CORNER ASPECT LOCK (bugs.txt 2026-12-10): with @p keepAspect (the
+/// default) a CORNER handle keeps original's width:height. The drag, taken
+/// into the image's own frame, is projected onto the rect's diagonal to give
+/// one scale s for both sides, s is floored so neither side drops below
+/// 10 pt (so the floor keeps the ratio too, and the rect never inverts), and
+/// the opposite corner stays put. keepAspect = false (Shift held) is the old
+/// free corner. Edge handles always change one dimension only.
 [[nodiscard]] QRectF resizeRectForHandle(HandlePosition handle, const QRectF& original,
-                                         QPointF delta, float rotationRadians);
+                                         QPointF delta, float rotationRadians,
+                                         bool keepAspect = true);
 
 /// PAGE CLAMP RULE (phase-3 of ui-tweaks): an image's CENTRE must stay inside
 /// its page rect (Page::mediaBox: the page's MediaBox, in the fitz space of
@@ -237,10 +266,14 @@ inline constexpr char kImageOverflowCropTooltip[] =
 /// edge drag by half the delta's component along the image's own axis; that
 /// component (only) is clamped, so a rotated image's edge stops at the limit
 /// while the rest of the drag still applies. Equal to resizeRectForHandle()
-/// whenever that result already obeys the rule.
+/// whenever that result already obeys the rule. With @p keepAspect a corner
+/// keeps its ratio here too: the largest fraction of the drag whose
+/// ratio-kept rect obeys the rule is taken (the locked scale grows with the
+/// fraction, so that fraction is found by bisection).
 [[nodiscard]] QRectF clampResizedRectToPage(HandlePosition handle, const QRectF& original,
                                             QPointF delta, float rotationRadians,
-                                            const QRectF& pageRect);
+                                            const QRectF& pageRect,
+                                            bool keepAspect = true);
 
 /// The image quad (@p bbox turned by @p clockwiseDegrees about its centre,
 /// the QPainter::rotate convention in fitz Y-down space) minus @p pageRect.

@@ -274,12 +274,13 @@ TEST_F(ImageLivePreviewTest, MoveDrawsTheImageAtTheNewPositionAndNotTheOld)
     EXPECT_TRUE(near(img.pixel((c + QPointF(-qx, qy)).toPoint()), kGreen));
     EXPECT_TRUE(near(img.pixel((c + QPointF(qx, qy)).toPoint()), kYellow));
 
-    // The old position is washed out, not drawn.
+    // The old position shows the page without the image (paper here), not
+    // the image and not a washed-out copy of it (ImageDragGhost.*).
     const QPointF oc = before.center();
     for (QPointF off : {QPointF(-qx, -qy), QPointF(qx, -qy), QPointF(-qx, qy), QPointF(qx, qy)}) {
         const QRgb px = img.pixel((oc + off).toPoint());
         EXPECT_FALSE(isAnyQuadrantColour(px)) << "image still drawn at the old position: " << describe(px);
-        EXPECT_GT(qAlpha(px), 100) << "the old position should carry the white wash";
+        EXPECT_GT(qAlpha(px), 100) << "the old position should be covered with paper";
         EXPECT_GT(qRed(px), 200);
         EXPECT_GT(qBlue(px), 200);
     }

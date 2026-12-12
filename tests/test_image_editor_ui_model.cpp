@@ -669,8 +669,13 @@ TEST(ImagePlacementStateUiTest, TopLeftHandleDragOfRotatedImageKeepsTheOppositeC
     mouse(QEvent::MouseMove, to);
     mouse(QEvent::MouseButtonRelease, to);
     ASSERT_EQ(fires, 1);
-    EXPECT_NEAR(w, 220.0f, 0.01f) << "own width";
-    EXPECT_NEAR(h, 130.0f, 0.01f) << "own height";
+    // A corner keeps the image's width:height (bugs.txt 2026-12-10): the
+    // (-20, -10) own-frame drag is projected onto the diagonal for one scale.
+    // (This used to expect 220 x 130, the free corner, which now needs Shift;
+    // the opposite-corner property this test is about is unchanged.)
+    const double s = (220.0 * 200.0 + 130.0 * 120.0) / (200.0 * 200.0 + 120.0 * 120.0);
+    EXPECT_NEAR(w, float(s * 200.0), 0.01f) << "own width";
+    EXPECT_NEAR(h, float(s * 120.0), 0.01f) << "own height";
     // The bottom-right corner, on screen, before and after.
     const QPointF brBefore = rotateAbout(kRect.bottomRight(), c, -info.rotationRadians);
     const QRectF r(x, y, w, h);

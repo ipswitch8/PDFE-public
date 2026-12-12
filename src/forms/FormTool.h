@@ -347,6 +347,15 @@ public:
     /// so this is a std::function like the other callbacks.
     std::function<bool(int pageIndex, int widgetIndex)> deleteSelectedField;
 
+    /// Arrow-key nudge (bugs.txt 2026-12-10): move the selected, NOT-being-
+    /// edited field from @p oldRect to @p newRect. The host runs a
+    /// MoveFormFieldCommand with the Page parked in MainWindow::commandPages_
+    /// (the deleteSelectedField lifetime machinery) and returns true; false
+    /// or unset makes onKeyPress execute the command directly on page_
+    /// (standalone / unit contexts).
+    std::function<bool(int pageIndex, int widgetIndex, QRectF oldRect, QRectF newRect)>
+        moveSelectedField;
+
 private:
     void commitEdit();
     void cancelEdit();

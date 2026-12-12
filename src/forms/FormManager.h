@@ -181,6 +181,14 @@ public:
     /// @return The widget index of the restored field
     int restoreFormField(const pdfe::core::Page* page, const FormFieldData& data);
 
+    /// Move / resize a widget: write @p rect (page space, the same frame
+    /// getFormField().rect is read in) as the widget's /Rect and regenerate
+    /// its appearance. Arrow-key nudge (bugs.txt 2026-12-10) moves a field
+    /// through MoveFormFieldCommand, which calls this for execute, undo and
+    /// redo. False (nothing written) when @p page is null, the index does not
+    /// name a widget, or the rect is empty or not finite.
+    bool setFieldRect(const pdfe::core::Page* page, int widgetIndex, const QRectF& rect);
+
     /// GitHub #460: set a text, combo or list field's default appearance
     /// (/DA font, size and colour) and regenerate its appearance stream.
     ///

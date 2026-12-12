@@ -7869,6 +7869,13 @@ void MainWindow::openFile(const QString& filePath)
             return switchToFormFillAt(pageIndex, pdfPoint);
         };
 
+        // A Select-tool click on a signature field signs it. Without this
+        // the click did nothing: the fill hook above leaves signatures alone.
+        canvas_->signatureFieldClickRequested = [this](int pageIndex,
+                                                       QPointF pdfPoint) -> bool {
+            return signatureFieldClickAt(pageIndex, pdfPoint);
+        };
+
         // Wire annotation tooltip for hover preview
         canvas_->tooltipRequested = [this](int pageIndex, QPointF pdfPoint) -> QString {
             // Annotation tooltips
@@ -8727,8 +8734,9 @@ bool MainWindow::switchToFormFillAt(int pageIndex, QPointF pdfPoint)
     case pdfe::forms::FormFieldType::ListBox:
         break;
     default:
-        // Signatures route to the signing flow and push buttons run actions;
-        // neither is "filling", so the Select tool keeps them.
+        // Neither a signature nor a push button is "filling". Signatures are
+        // taken before this, by signatureFieldClickAt (the canvas calls it
+        // first); push buttons stay with the Select tool.
         return false;
     }
 
@@ -8751,6 +8759,38 @@ bool MainWindow::switchToFormFillAt(int pageIndex, QPointF pdfPoint)
             4000);
     }
     return true;
+}
+
+bool MainWindow::signatureFieldClickAt(int pageIndex, QPointF pdfPoint)
+{
+    if (!document_ || !formManager_ || !signatureManager_) return false;
+    auto page = document_->page(pageIndex);
+    if (!page) return false;
+    const auto hit = formManager_->getFormFieldAt(page.get(), pdfPoint);
+    if (!hit.has_value()) return false;
+    pdfe::forms::FormFieldData field;
+    try {
+        field = formManager_->getFormField(page.get(), *hit);
+    } catch (const std::exception&) {
+        return false;
+    }
+    if (field.type != pdfe::forms::FormFieldType::Signature) return false;
+
+    // Deferred for the reason the Form Tool route gives (GitHub #328): the
+    // sign flow opens modal dialogs, and this runs inside the canvas press
+    // handler. onSignatureFieldActivated reports signed / read-only /
+    // unresolved fields itself.
+    const int widgetIndex = *hit;
+    QTimer::singleShot(0, this, [this, pageIndex, widgetIndex]() {
+        onSignatureFieldActivated(pageIndex, widgetIndex);
+    });
+    return true;
+}
+
+void MainWindow::reportSignatureClickFeedback(const QString& message)
+{
+    lastSignatureClickFeedback_ = message;
+    if (statusBar_) statusBar_->showMessage(message, 6000);
 }
 
 bool MainWindow::followLinkAt(int pageIndex, QPointF pdfPoint)
@@ -12325,6 +12365,26 @@ void MainWindow::onAnnotationToolSelected(QAction* action)
                 return true;
             };
 
+        // Arrow-key nudge (bugs.txt 2026-12-10): move the selected, not-being-
+        // edited field one step. Same parking as deleteSelectedField above, so
+        // undoing the MoveFormFieldCommand after a save cannot dangle.
+        formTool->moveSelectedField =
+            [this](int pageIndex, int widgetIndex, QRectF oldRect, QRectF newRect) -> bool {
+                if (!document_ || !formManager_ || !undoManager_) return false;
+                auto page = document_->page(pageIndex);
+                if (!page) return false;
+                auto* pagePtr = page.get();
+                commandPages_.push_back(std::move(page));
+                undoManager_->execute(
+                    std::make_unique<pdfe::forms::MoveFormFieldCommand>(
+                        formManager_.get(), pagePtr, widgetIndex, oldRect, newRect));
+                if (canvas_) {
+                    canvas_->refreshPage(pageIndex);
+                }
+                updateWindowTitle();
+                return true;
+            };
+
         // Show the form toolbar. The field-type actions are connected ONCE in
         // setupToolBars() and resolve the live tool through canvas_ at trigger
         // time — see the GitHub #243 note there. Connecting them here, per
@@ -15625,6 +15685,8 @@ bool MainWindow::signTargetField(int targetPage, int targetWidget)
 {
     if (!document_ || !signatureManager_) return false;
     if (targetPage < 0 || targetWidget < 0) return false;
+    ++signFlowEntryCount_;
+    lastSignFlowTargetWidget_ = targetWidget;
 
     // Existing-field flow: the field already has its geometry; the dialog
     // shows it read-only (GitHub #370). Look the rect up so the user sees
@@ -16088,51 +16150,103 @@ int MainWindow::signatureFieldCountForTesting() const
 }
 
 // GitHub #328 — a Signature form field was clicked on the canvas (reported
-// by FormTool::signatureFieldActivated). pageWidgetIndex is the clicked
-// widget's index in the page's FULL widget list (FormManager indexing), which
-// differs from the signature-only index SignatureManager uses — translate it
-// by matching the clicked field's rect/name against the unsigned signatures on
-// that page, then run the same sign flow onSignDocument uses.
+// by FormTool::signatureFieldActivated, or by signatureFieldClickAt under
+// the Select tool). pageWidgetIndex is the clicked widget's index in the
+// page's FULL widget list (FormManager indexing), which differs from the
+// signature-only index SignatureManager uses.
+//
+// The translation is by ORDER: both managers walk the page's widgets with
+// pdf_first_widget / pdf_next_widget, so the clicked widget's signature-only
+// index is the number of signature widgets before it. It used to match by
+// name or rect, and the names never agree on a field that has a tooltip or
+// a parent: FormManager reports the fully-qualified name, SignatureManager
+// pdf_annot_field_label (the /TU tooltip when there is one). Only the rect
+// fallback kept that working. The rect is still compared, as a check that
+// the order really lined up.
+//
+// A click that does not start a sign flow says why, on the status bar: a
+// field that is signed, read-only or cannot be read. It used to return
+// silently, which is indistinguishable from "clicking a signature field does
+// nothing". (Tests: SelectToolSignsField.ReadOnlyFieldSaysWhyAndDoesNotSign,
+// AlreadySignedFieldSaysSoAndIsNotResigned, UnreadableWidgetSaysSoAndDoesNotSign;
+// the order mapping: StackedFieldsAreToldApartByWidgetOrder.)
 void MainWindow::onSignatureFieldActivated(int pageIndex, int pageWidgetIndex)
 {
     if (!document_ || !signatureManager_ || !formManager_) return;
+    lastSignatureClickFeedback_.clear();
 
-    std::string clickedName;
-    QRectF clickedRect;
+    pdfe::forms::FormFieldData clicked;
+    int sigOrdinal = 0;
     try {
         auto page = document_->page(pageIndex);
         if (!page) return;
-        auto fd = formManager_->getFormField(page.get(), pageWidgetIndex);
-        clickedName = fd.fieldName;
-        clickedRect = fd.rect;
+        clicked = formManager_->getFormField(page.get(), pageWidgetIndex);
+        for (int i = 0; i < pageWidgetIndex; ++i) {
+            if (formManager_->getFormField(page.get(), i).type ==
+                pdfe::forms::FormFieldType::Signature) {
+                ++sigOrdinal;
+            }
+        }
     } catch (const std::exception&) {
+        reportSignatureClickFeedback(
+            tr("That signature field could not be read, so it cannot be signed."));
         return;
     }
+    if (clicked.type != pdfe::forms::FormFieldType::Signature) return;
 
-    // Map the page-widget index to the signature-only index. Prefer a field
-    // name match; fall back to an (epsilon) rect match for the same page. Both
-    // the FormManager rect and the SignatureData rect come from pdf_annot_rect
-    // in fitz space, so they are the same values for the same widget.
-    auto sigs = signatureManager_->listSignatures(document_.get());
-    int targetWidget = -1;
-    const double eps = 0.5;
+    const auto sameRect = [](const QRectF& a, const QRectF& b) {
+        const double eps = 0.5;
+        return std::abs(a.x() - b.x()) < eps && std::abs(a.y() - b.y()) < eps &&
+               std::abs(a.width() - b.width()) < eps &&
+               std::abs(a.height() - b.height()) < eps;
+    };
+
+    std::optional<pdfe::signatures::SignatureData> target;
+    std::vector<pdfe::signatures::SignatureData> sigs;
+    try {
+        sigs = signatureManager_->listSignatures(document_.get());
+    } catch (const std::exception&) {
+        sigs.clear();
+    }
     for (const auto& s : sigs) {
-        if (s.isSigned || s.pageIndex != pageIndex) continue;
-        bool nameMatch = !clickedName.empty() && s.fieldName == clickedName;
-        bool rectMatch =
-            std::abs(s.rect.x() - clickedRect.x()) < eps &&
-            std::abs(s.rect.y() - clickedRect.y()) < eps &&
-            std::abs(s.rect.width() - clickedRect.width()) < eps &&
-            std::abs(s.rect.height() - clickedRect.height()) < eps;
-        if (nameMatch || rectMatch) {
-            targetWidget = s.widgetIndex;
+        if (s.pageIndex == pageIndex && s.widgetIndex == sigOrdinal &&
+            sameRect(s.rect, clicked.rect)) {
+            target = s;
             break;
         }
     }
+    if (!target) {
+        // The order did not line up (it always should); fall back to the one
+        // signature widget on this page at the clicked rect.
+        for (const auto& s : sigs) {
+            if (s.pageIndex == pageIndex && sameRect(s.rect, clicked.rect)) {
+                target = s;
+                break;
+            }
+        }
+    }
 
-    if (targetWidget < 0) {
-        // Clicked field is a signature widget but could not be resolved to an
-        // unsigned signature (e.g. already signed). Nothing to do silently.
+    const QString name = QString::fromStdString(clicked.fieldName);
+    if (!target) {
+        // Defensive: both managers read the same widgets with the same
+        // pdf_annot_rect, so a signature widget the FormManager reports is
+        // always in the SignatureManager's list. No document reaches this;
+        // it reports rather than returning silently in case one ever does.
+        reportSignatureClickFeedback(
+            tr("The signature field \"%1\" could not be found among the "
+               "document's signatures, so it cannot be signed.").arg(name));
+        return;
+    }
+    if (target->isSigned) {
+        reportSignatureClickFeedback(
+            tr("The signature field \"%1\" is already signed. See the "
+               "Signatures panel for its details.").arg(name));
+        return;
+    }
+    if (clicked.isReadOnly) {
+        reportSignatureClickFeedback(
+            tr("The signature field \"%1\" is read-only and cannot be signed.")
+                .arg(name));
         return;
     }
 
@@ -16141,7 +16255,7 @@ void MainWindow::onSignatureFieldActivated(int pageIndex, int pageWidgetIndex)
     // message is headless-safe (the hard failures inside the flow surface
     // their own error through showSigningError).
     lastSigningErrorForTesting_.clear();
-    const bool committed = signTargetField(pageIndex, targetWidget);
+    const bool committed = signTargetField(pageIndex, target->widgetIndex);
     if (!committed && statusBar_) {
         statusBar_->showMessage(
             tr("The document was not signed."), 5000);

@@ -1116,6 +1116,28 @@ void AnnotationManager::setRect(
             return;
         }
 
+        // The caller's rect is in the frame getAnnotation() reports: the
+        // annotation's BOUNDS (pdf_bound_annot), which for a bordered shape
+        // include the stroke MuPDF added around its own rect when it built
+        // the appearance (/RD). pdf_set_annot_rect takes that inner rect, and
+        // the next appearance build adds the stroke again -- so writing the
+        // bounds back unchanged grew a 1 pt-bordered square by 2 pt on every
+        // move (found by the arrow-key nudge, bugs.txt 2026-12-10: a nudge is
+        // a move, and ten of them visibly inflated the shape; a body drag had
+        // the same drift, one step per drag). Take the current margins
+        // between bounds and inner rect off the caller's rect, so a move is a
+        // pure translation and a resize lands the bounds where it was asked.
+        {
+            const fz_rect inner = pdf_annot_rect(ctx, annot);
+            const fz_rect outer = pdf_bound_annot(ctx, annot);
+            const float ml = inner.x0 - outer.x0, mt = inner.y0 - outer.y0;
+            const float mr = outer.x1 - inner.x1, mb = outer.y1 - inner.y1;
+            const bool sane = ml >= 0.0f && mt >= 0.0f && mr >= 0.0f && mb >= 0.0f;
+            const fz_rect wanted = fz_make_rect(r.x0 + ml, r.y0 + mt, r.x1 - mr, r.y1 - mb);
+            if (sane && wanted.x1 > wanted.x0 && wanted.y1 > wanted.y0) {
+                r = wanted;
+            }
+        }
         pdf_set_annot_rect(ctx, annot, r);
         pdf_update_annot(ctx, annot);
     });

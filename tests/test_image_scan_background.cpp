@@ -330,8 +330,15 @@ protected:
         drag(b.bottomRight(), b.bottomRight() + QPointF(20, 10));
         EXPECT_EQ(resizes_, r0 + 2) << name << ": the handle drag committed nothing";
         const PageImageInfo resized = placed(name);
-        EXPECT_NEAR(resized.boundingBox.width(), b.width() + 20, 0.5) << name;
-        EXPECT_NEAR(resized.boundingBox.height(), b.height() + 10, 0.5) << name;
+        // A corner keeps the image's width:height (bugs.txt 2026-12-10): the
+        // (+20, +10) drag is projected onto the diagonal for one scale. (This
+        // used to expect +20 and +10 independently, the free corner, which
+        // now needs Shift; see ImageCornerAspect.*.)
+        const double W = b.width(), H = b.height();
+        const double s = ((W + 20) * W + (H + 10) * H) / (W * W + H * H);
+        EXPECT_NEAR(resized.boundingBox.width(), s * W, 0.5) << name;
+        EXPECT_NEAR(resized.boundingBox.height(), s * H, 0.5) << name;
+        EXPECT_GT(resized.boundingBox.width(), W) << name << ": an outward corner drag grows it";
         ASSERT_TRUE(resyncImageToolPlacement(*tool_, page_.get(), doc_.get(), name,
                                              resized.occurrence));
 

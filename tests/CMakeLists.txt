@@ -687,6 +687,10 @@ add_executable(pdfe_tests
     # rotated-handle hit-test (see docs/audit/ui-image-stamp-interaction-investigation.md).
     test_image_tool_interaction.cpp
     test_image_live_preview.cpp   # live pixels during move/resize/rotate
+    test_image_preview_transparency.cpp  # preview keeps the image soft mask (bugs.txt 2026-12-10)
+    test_image_drag_ghost.cpp  # no ghost where a dragged image was (bugs.txt 2026-12-10)
+    test_image_corner_aspect.cpp  # corner resize keeps the ratio, Shift frees it (bugs.txt 2026-12-10)
+    test_arrow_nudge.cpp  # arrow keys nudge the selected item, never the caret (bugs.txt 2026-12-10)
     test_image_page_bounds.cpp    # page clamp, red overflow, crop-on-save tooltip
     test_image_save_crop.cpp      # save crops images that hang off their page
     test_image_mediabox_bounds.cpp # ui-tweaks-2: the image page box is the MediaBox
@@ -809,6 +813,7 @@ add_executable(pdfe_tests
     test_select_tool_rotation_handle.cpp
     test_pdfcanvas_setdocument_tool_release.cpp
     test_form_fields_after_save.cpp   # DCA 0128: form fields dead after save / reopen
+    test_select_tool_signs_field.cpp  # Select-tool click on an existing signature field signs it
     test_sign_reopen_holders.cpp      # DCA 0132: holders left on the freed document after a sign
     test_form_field_page_resolution.cpp   # DCA 0133: form field looked up on the viewport-centre page
     test_form_edit_commit_on_save.cpp     # DCA 0134: text being typed into a field was not saved

@@ -322,8 +322,15 @@ TEST_F(ImageBackgroundSelectToolTest, AfterADoubleClickResizeRotateAndDeleteAppl
     drag(b.bottomRight(), b.bottomRight() + QPointF(-40, -30));
     ASSERT_EQ(resizes_, 1) << "the handle drag committed nothing";
     EXPECT_EQ(lastCommitted_, scanName_);
-    EXPECT_NEAR(lastRect_.width(), b.width() - 40, 0.5);
-    EXPECT_NEAR(lastRect_.height(), b.height() - 30, 0.5);
+    // A corner keeps the image's width:height (bugs.txt 2026-12-10): the
+    // (-40, -30) drag is projected onto the diagonal, one scale for both
+    // sides. (This used to expect width - 40 and height - 30 independently,
+    // the free corner, which now needs Shift; see ImageCornerAspect.*.)
+    const double W = b.width(), H = b.height();
+    const double s = ((W - 40) * W + (H - 30) * H) / (W * W + H * H);
+    EXPECT_NEAR(lastRect_.width(), s * W, 0.5);
+    EXPECT_NEAR(lastRect_.height(), s * H, 0.5);
+    EXPECT_LT(lastRect_.width(), W) << "an inward corner drag shrinks the image";
 
     // Rotate by the rotation handle (20 px above the top centre at zoom 1).
     // The overlay was resized above; put it back so the handle is where the

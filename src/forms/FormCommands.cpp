@@ -427,6 +427,36 @@ void CreateFormFieldCommand::rebindPage(pdfe::core::Page* page) { page_ = page; 
 int DeleteFormFieldCommand::pageIndex() const { return page_ ? page_->index() : -1; }
 void DeleteFormFieldCommand::rebindPage(pdfe::core::Page* page) { page_ = page; }
 
+// ============================================================================
+// MoveFormFieldCommand (arrow-key nudge, bugs.txt 2026-12-10)
+// ============================================================================
+
+MoveFormFieldCommand::MoveFormFieldCommand(FormManager* manager, pdfe::core::Page* page,
+                                           int widgetIndex, QRectF oldRect, QRectF newRect)
+    : manager_(manager), page_(page), widgetIndex_(widgetIndex),
+      oldRect_(oldRect), newRect_(newRect) {}
+
+void MoveFormFieldCommand::execute()
+{
+    applied_ = manager_ && manager_->setFieldRect(page_, widgetIndex_, newRect_);
+    executed_ = true;
+}
+
+void MoveFormFieldCommand::undo()
+{
+    if (applied_) manager_->setFieldRect(page_, widgetIndex_, oldRect_);
+}
+
+void MoveFormFieldCommand::redo()
+{
+    if (applied_) manager_->setFieldRect(page_, widgetIndex_, newRect_);
+}
+
+std::string MoveFormFieldCommand::description() const { return "Move Form Field"; }
+
+int MoveFormFieldCommand::pageIndex() const { return page_ ? page_->index() : -1; }
+void MoveFormFieldCommand::rebindPage(pdfe::core::Page* page) { page_ = page; }
+
 int SetFieldAppearanceCommand::pageIndex() const { return page_ ? page_->index() : -1; }
 void SetFieldAppearanceCommand::rebindPage(pdfe::core::Page* page) { page_ = page; }
 

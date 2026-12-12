@@ -9,6 +9,7 @@
 
 #include <stdexcept>
 #include <algorithm>
+#include <cmath>
 #include <functional>
 #include <map>
 #include <set>
@@ -1762,6 +1763,37 @@ int FormManager::restoreFormField(const pdfe::core::Page* page, const FormFieldD
 }
 
 // ─── GitHub #460: the default appearance of a text/combo/list field ─────────
+
+bool FormManager::setFieldRect(const pdfe::core::Page* page, int widgetIndex,
+                               const QRectF& rect) {
+    if (!page || widgetIndex < 0) return false;
+    if (!rect.isValid() || !std::isfinite(rect.x()) || !std::isfinite(rect.y()) ||
+        !std::isfinite(rect.width()) || !std::isfinite(rect.height())) {
+        return false;
+    }
+    const float x0 = static_cast<float>(rect.left());
+    const float y0 = static_cast<float>(rect.top());
+    const float x1 = static_cast<float>(rect.right());
+    const float y1 = static_cast<float>(rect.bottom());
+
+    pdf_page* pdfPage = pImpl->getPdfPage(page);
+    return pImpl->context->executeReturn<bool>(
+        [pdfPage, widgetIndex, x0, y0, x1, y1](fz_context* ctx) -> bool {
+            pdf_annot* widget = getNthWidget(ctx, pdfPage, widgetIndex);
+            if (!widget) return false;
+            pdf_set_annot_rect(ctx, widget, fz_make_rect(x0, y0, x1, y1));
+            // Same appearance handling as the value / appearance setters: a
+            // pathological rich-text value is never laid out (stack overflow
+            // in MuPDF's HTML parser); the viewer is told to synthesise it.
+            pdf_obj* fieldObj = pdf_annot_obj(ctx, widget);
+            if (richTextValueIsPathological(ctx, fieldObj)) {
+                writeNeedAppearances(ctx, pdfPage->doc, 1);
+                return true;
+            }
+            pdf_update_annot(ctx, widget);
+            return true;
+        });
+}
 
 bool FormManager::setFieldDefaultAppearance(const pdfe::core::Page* page, int widgetIndex,
                                             const std::string& font, float size,

@@ -1,0 +1,21 @@
+{
+  "pageCount": 1,
+  "isEncrypted": false,
+  "hasForm": false,
+  "hasForms": false,
+  "hasAnnotations": false,
+  "hasImages": true,
+  "pdfVersion": "1.7",
+  "fileSize": 1673,
+  "origin": "generated",
+  "category_tags": [
+    "no-encryption",
+    "has-images"
+  ],
+  "scripts": [],
+  "contentKind": "scanned-image-only",
+  "description": "ui-bugs-2026-12-10. Page content beneath and around three images (opaque ImRed, half-masked ImHalf, ImTilt turned 30 degrees) under a blue vector stripe, for the drag-ghost, corner-aspect and arrow-nudge tests. Hand-written by gen_ghost_drag.py; see tests/fixtures/README.md.",
+  "page_count": 1,
+  "has_xref_repair": false,
+  "fixture_type": "scanned-image-only"
+}

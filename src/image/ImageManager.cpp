@@ -776,8 +776,186 @@ bool ImageManager::extractImageToFile(
     return img.save(QString::fromStdString(outputPath));
 }
 
+/// See ImageManager.h. Reads the samples of @p use (gray or RGB, with or
+/// without alpha) and, when @p m is given, applies its first component as
+/// coverage. Only the pixmap fields are read, so it needs no fz_context.
+QImage pixmapSamplesToQImage(const fz_pixmap* use, const fz_pixmap* m)
+{
+    QImage result;
+    if (!use) return result;
+    if (m && (m->w != use->w || m->h != use->h || m->n < 1)) m = nullptr;
+    const int w = use->w;
+    const int h = use->h;
+    const int n = use->n;
+    const bool hasAlpha = use->alpha != 0;
+    const int colorants = n - (hasAlpha ? 1 : 0);
+    // Without a mask the layouts the extract has always returned are
+    // kept, copied as they are (ImageDataExtractModel pins them):
+    // gray -> Grayscale8, RGB -> RGB888, RGB with alpha -> premultiplied
+    // RGBA (MuPDF keeps a pixmap with alpha premultiplied).
+    QImage::Format direct = QImage::Format_Invalid;
+    if (!m) {
+        if (n == 1 && !hasAlpha) direct = QImage::Format_Grayscale8;
+        else if (n == 3 && !hasAlpha) direct = QImage::Format_RGB888;
+        else if (n == 4 && hasAlpha) direct = QImage::Format_RGBA8888_Premultiplied;
+    }
+    if (direct != QImage::Format_Invalid && w > 0 && h > 0) {
+        result = QImage(w, h, direct);
+        // A QImage that could not be allocated is null and has no
+        // scan lines: return it (null, "could not extract") rather
+        // than copy into it.
+        for (int y = 0; y < h && !result.isNull(); ++y) {
+            std::memcpy(result.scanLine(y), use->samples + static_cast<size_t>(y) * use->stride,
+                        static_cast<size_t>(w) * n);
+        }
+    } else if ((colorants == 1 || colorants == 3) && w > 0 && h > 0) {
+        // A soft mask to apply, or gray with alpha (which had no
+        // layout before and gave no image): premultiplied RGBA, the
+        // mask applied by premultiplying. Opaque pixels get alpha 255.
+        result = QImage(w, h, QImage::Format_RGBA8888_Premultiplied);
+        for (int y = 0; y < h && !result.isNull(); ++y) {
+            const unsigned char* src = use->samples + static_cast<size_t>(y) * use->stride;
+            const unsigned char* msk =
+                m ? m->samples + static_cast<size_t>(y) * m->stride : nullptr;
+            unsigned char* dst = result.scanLine(y);
+            for (int x = 0; x < w; ++x) {
+                const unsigned char* px = src + static_cast<size_t>(x) * n;
+                unsigned int r = px[0];
+                unsigned int g = colorants == 3 ? px[1] : px[0];
+                unsigned int b = colorants == 3 ? px[2] : px[0];
+                unsigned int a = hasAlpha ? px[colorants] : 255u;
+                if (msk) {
+                    // The mask's first component is its coverage.
+                    const unsigned int mv = msk[static_cast<size_t>(x) * m->n];
+                    r = (r * mv + 127) / 255;
+                    g = (g * mv + 127) / 255;
+                    b = (b * mv + 127) / 255;
+                    a = (a * mv + 127) / 255;
+                }
+                dst[4 * x + 0] = static_cast<unsigned char>(r);
+                dst[4 * x + 1] = static_cast<unsigned char>(g);
+                dst[4 * x + 2] = static_cast<unsigned char>(b);
+                dst[4 * x + 3] = static_cast<unsigned char>(a);
+            }
+        }
+    }
+    return result;
+}
+
+namespace {
+
+/// The draw device's own image callbacks, and the placement to leave out,
+/// for the render in progress on this thread (renderRegionWithoutPlacement).
+struct SkipPlacement {
+    fz_matrix target;
+    float tol = 0.0f;
+    void (*fillImage)(fz_context*, fz_device*, fz_image*, fz_matrix, float, fz_color_params) = nullptr;
+    void (*fillImageMask)(fz_context*, fz_device*, fz_image*, fz_matrix, fz_colorspace*,
+                          const float*, float, fz_color_params) = nullptr;
+    int skipped = 0;
+};
+thread_local SkipPlacement* t_skip = nullptr;
+
+bool isSkippedPlacement(fz_matrix ctm)
+{
+    const SkipPlacement* s = t_skip;
+    if (!s) return false;
+    return std::fabs(ctm.a - s->target.a) <= s->tol && std::fabs(ctm.b - s->target.b) <= s->tol &&
+           std::fabs(ctm.c - s->target.c) <= s->tol && std::fabs(ctm.d - s->target.d) <= s->tol &&
+           std::fabs(ctm.e - s->target.e) <= s->tol && std::fabs(ctm.f - s->target.f) <= s->tol;
+}
+
+void skipFillImage(fz_context* ctx, fz_device* dev, fz_image* img, fz_matrix ctm, float alpha,
+                   fz_color_params cp)
+{
+    if (isSkippedPlacement(ctm)) {
+        ++t_skip->skipped;
+        return;
+    }
+    t_skip->fillImage(ctx, dev, img, ctm, alpha, cp);
+}
+
+void skipFillImageMask(fz_context* ctx, fz_device* dev, fz_image* img, fz_matrix ctm,
+                       fz_colorspace* cs, const float* color, float alpha, fz_color_params cp)
+{
+    if (isSkippedPlacement(ctm)) {
+        ++t_skip->skipped;
+        return;
+    }
+    t_skip->fillImageMask(ctx, dev, img, ctm, cs, color, alpha, cp);
+}
+
+} // namespace
+
+QImage ImageManager::renderRegionWithoutPlacement(const pdfe::core::Page* page, const QRectF& region,
+                                                  const std::array<float, 6>& placementCtm,
+                                                  float scale)
+{
+    if (!page || !page->fzPage() || region.isEmpty() || !(scale > 0.0f)) return QImage();
+    const fz_matrix ctm = fz_scale(scale, scale);
+    const fz_rect r = fz_make_rect(static_cast<float>(region.left()), static_cast<float>(region.top()),
+                                   static_cast<float>(region.right()),
+                                   static_cast<float>(region.bottom()));
+    const fz_irect bbox = fz_round_rect(fz_transform_rect(r, ctm));
+    const qint64 w = qint64(bbox.x1) - qint64(bbox.x0);
+    const qint64 h = qint64(bbox.y1) - qint64(bbox.y0);
+    if (w <= 0 || h <= 0 || w * h > qint64(64) * 1024 * 1024) return QImage();
+    QImage image(static_cast<int>(w), static_cast<int>(h), QImage::Format_RGBA8888);
+    if (image.isNull() || image.bytesPerLine() != w * 4) return QImage();
+    unsigned char* samples = image.bits();
+
+    SkipPlacement skip;
+    // The image's matrix as the device sees it. The PDF interpreter draws an
+    // image with its unit square flipped (pdf_show_image: pre-translate (0,1),
+    // pre-scale (1,-1), so sample row 0 lands at the top), then the
+    // placement, then the render scale.
+    const fz_matrix placement = fz_make_matrix(placementCtm[0], placementCtm[1], placementCtm[2],
+                                               placementCtm[3], placementCtm[4], placementCtm[5]);
+    skip.target = fz_concat(fz_pre_scale(fz_pre_translate(placement, 0, 1), 1, -1), ctm);
+    // 0.05 pt: far below any visible offset, far above float noise between
+    // the placement scanner's matrix and the interpreter's.
+    skip.tol = 0.05f * scale;
+    fz_page* fzPage = page->fzPage();
+    bool ok = false;
+    try {
+        impl_->context->execute([&](fz_context* ctx) {
+            fz_pixmap* pix = nullptr;
+            fz_device* dev = nullptr;
+            fz_var(pix);
+            fz_var(dev);
+            fz_try(ctx) {
+                pix = fz_new_pixmap_with_bbox_and_data(ctx, fz_device_rgb(ctx), bbox, nullptr, 1,
+                                                       samples);
+                fz_clear_pixmap(ctx, pix);
+                dev = fz_new_draw_device(ctx, ctm, pix);
+                skip.fillImage = dev->fill_image;
+                skip.fillImageMask = dev->fill_image_mask;
+                if (skip.fillImage) dev->fill_image = skipFillImage;
+                if (skip.fillImageMask) dev->fill_image_mask = skipFillImageMask;
+                t_skip = &skip;
+                fz_run_page(ctx, fzPage, dev, fz_identity, nullptr);
+                fz_close_device(ctx, dev);
+            }
+            fz_always(ctx) {
+                t_skip = nullptr;
+                fz_drop_device(ctx, dev);
+                fz_drop_pixmap(ctx, pix);
+            }
+            fz_catch(ctx) {
+                fz_rethrow(ctx);
+            }
+        });
+        ok = true;
+    } catch (...) {
+        ok = false;
+    }
+    lastSkippedPlacementDraws_ = skip.skipped;
+    return ok ? image : QImage();
+}
+
 QImage ImageManager::extractImage(
-    const pdfe::core::Page* page, const pdfe::core::Document* doc, int imageIndex)
+    const pdfe::core::Page* page, const pdfe::core::Document* doc, int imageIndex,
+    bool applySoftMask)
 {
     if (!page || !doc) return {};
 
@@ -804,48 +982,55 @@ QImage ImageManager::extractImage(
         fz_image* fzImage = nullptr;
         fz_pixmap* pix = nullptr;
         fz_pixmap* rgb = nullptr;
+        fz_pixmap* maskPix = nullptr;
+        fz_pixmap* maskScaled = nullptr;
         fz_var(fzImage);
         fz_var(pix);
         fz_var(rgb);
+        fz_var(maskPix);
+        fz_var(maskScaled);
         fz_try(ctx) {
             fzImage = pdf_load_image(ctx, pdfDoc, xobj);
             pix = fz_get_pixmap_from_image(ctx, fzImage, nullptr, nullptr, nullptr, nullptr);
 
-            // The pixmap is in the image's own colour space. Only 8-bit gray
-            // and RGB samples can be copied into a QImage as they are; any
-            // other space (CMYK, Lab, ICC-based, DeviceN, ...) is converted to
-            // RGB the way the page renders it. A 4-component pixmap is CMYK,
-            // not RGBA: reading it as RGBA gave K as alpha (GitHub #439).
+            // The pixmap is in the image's own colour space. Gray and RGB
+            // samples are read as they are; any other space (CMYK, Lab,
+            // ICC-based, DeviceN, ...) is converted to RGB the way the page
+            // renders it. A 4-component pixmap without alpha is CMYK, not
+            // RGBA: reading it as RGBA gave K as alpha (GitHub #439).
             fz_colorspace* cs = fz_pixmap_colorspace(ctx, pix);
-            const bool gray = cs && fz_colorspace_is_gray(ctx, cs) && pix->n == 1;
+            const bool gray = cs && fz_colorspace_is_gray(ctx, cs);
             const bool rgbSpace = cs && fz_colorspace_is_rgb(ctx, cs);
             fz_pixmap* use = pix;
-            if (!gray && !rgbSpace) {
+            if (cs && !gray && !rgbSpace) {
                 rgb = fz_convert_pixmap(ctx, pix, fz_device_rgb(ctx), nullptr, nullptr,
                                         fz_default_color_params, 1);
                 use = rgb;
             }
 
-            const int w = use->w;
-            const int h = use->h;
-            const int n = use->n;
-            QImage::Format fmt = QImage::Format_Invalid;
-            if (n == 1 && !use->alpha) fmt = QImage::Format_Grayscale8;
-            else if (n == 3 && !use->alpha) fmt = QImage::Format_RGB888;
-            // MuPDF keeps colour premultiplied by alpha in a pixmap with alpha.
-            else if (n == 4 && use->alpha) fmt = QImage::Format_RGBA8888_Premultiplied;
-            if (fmt != QImage::Format_Invalid) {
-                result = QImage(w, h, fmt);
-                // A QImage that could not be allocated is null and has no
-                // scan lines: return it (null, "could not extract") rather
-                // than copy into it.
-                for (int y = 0; y < h && !result.isNull(); ++y) {
-                    std::memcpy(result.scanLine(y), use->samples + y * use->stride,
-                                static_cast<size_t>(w) * n);
+            // The soft mask (/SMask, or a /Mask stencil) is a SEPARATE image
+            // that fz_get_pixmap_from_image does not apply: the draw device
+            // does that when the page renders. Only on request (the preview):
+            // without it every transparent pixel came out as the colour
+            // stored under it -- usually black, so a transparent PNG's
+            // preview was a black box. Decode it and bring it to the colour
+            // pixmap's size.
+            if (applySoftMask && fzImage->mask) {
+                maskPix = fz_get_pixmap_from_image(ctx, fzImage->mask, nullptr, nullptr,
+                                                   nullptr, nullptr);
+                if (maskPix && (maskPix->w != use->w || maskPix->h != use->h)) {
+                    maskScaled = fz_scale_pixmap(ctx, maskPix, 0, 0, static_cast<float>(use->w),
+                                                 static_cast<float>(use->h), nullptr);
                 }
             }
+            const fz_pixmap* m = maskScaled ? maskScaled : maskPix;
+            if (m && (m->w != use->w || m->h != use->h || m->n < 1)) m = nullptr;
+
+            result = pixmapSamplesToQImage(use, m);
         }
         fz_always(ctx) {
+            fz_drop_pixmap(ctx, maskScaled);
+            fz_drop_pixmap(ctx, maskPix);
             fz_drop_pixmap(ctx, rgb);
             fz_drop_pixmap(ctx, pix);
             fz_drop_image(ctx, fzImage);

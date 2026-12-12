@@ -1,4 +1,5 @@
 #include "image/ImageTool.h"
+#include "core/ArrowNudge.h"
 #include "image/ImageManager.h"
 #include "image/ImagePlacement.h"
 #include "core/Page.h"
@@ -12,7 +13,11 @@
 #include <QBrush>
 #include <QPolygonF>
 #include <QTransform>
+#include <QPaintDevice>
+#include <QPainterPath>
+#include <QColor>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
 
@@ -79,6 +84,20 @@ public:
     /// overflow it must draw, instead of re-extracting on every repaint.
     int previewFor_ = -1;
 
+    /// The spot a dragged image is leaving: the page there WITHOUT the
+    /// selected placement (ImageManager::renderRegionWithoutPlacement), so
+    /// paint() shows what lies beneath the image instead of the stale tile's
+    /// copy of it (the "ghost", reported 2026-12-10). originalCtm_ is the
+    /// placement matrix at drag start; underlay_ is rendered lazily by
+    /// ensureUnderlay at the painter's scale and dropped with the preview.
+    std::array<float, 6> originalCtm_{};
+    QImage underlay_;
+    QRectF underlayRegion_;
+    float underlayScale_ = 0.0f;
+    bool underlayTried_ = false;
+    /// What the canvas paints under the page (setPaperColour); white by default.
+    QColor paperColour_ = QColor(Qt::white);
+
     /// The bound page's box (Page::mediaBox: the MediaBox in the fitz space
     /// of Page::boundingBox; ui-tweaks-2 phase-1), read once in setPage. Empty without a page; the clamp and the overflow are then off.
     QRectF pageRect_;
@@ -91,6 +110,26 @@ public:
     void dropPreview() {
         preview_ = QImage();
         previewFor_ = -1;
+        underlay_ = QImage();
+        underlayRegion_ = QRectF();
+        underlayScale_ = 0.0f;
+        underlayTried_ = false;
+    }
+
+    /// Render underlay_ for @p footprint (rendered fitz frame) at @p scale
+    /// device pixels per point, once per drag and scale. The region is
+    /// snapped outward to whole device pixels so the render lands on them.
+    void ensureUnderlay(const QRectF& footprint, float scale) {
+        if (!manager_ || !page_ || footprint.isEmpty() || !(scale > 0.0f)) return;
+        if (underlayTried_ && underlayScale_ == scale) return;
+        underlayTried_ = true;
+        underlayScale_ = scale;
+        const double x0 = std::floor(footprint.left() * scale) / scale;
+        const double y0 = std::floor(footprint.top() * scale) / scale;
+        const double x1 = std::ceil(footprint.right() * scale) / scale;
+        const double y1 = std::ceil(footprint.bottom() * scale) / scale;
+        underlayRegion_ = QRectF(QPointF(x0, y0), QPointF(x1, y1));
+        underlay_ = manager_->renderRegionWithoutPlacement(page_, underlayRegion_, originalCtm_, scale);
     }
 
     /// buildPreview() unless preview_ already belongs to the selection.
@@ -130,7 +169,13 @@ public:
             return;
         }
         const PageImageInfo& img = images_[selectedIndex_];
-        QImage src = manager_->extractImage(page_, doc_, img.imageIndex);
+        originalCtm_ = img.pageCtm;
+        underlay_ = QImage();
+        underlayTried_ = false;
+        // With the soft mask: the preview stands in for the page drawing the
+        // image, so transparent pixels must stay transparent.
+        QImage src = manager_->extractImage(page_, doc_, img.imageIndex,
+                                            /*applySoftMask=*/true);
         if (src.isNull()) {
             return;
         }
@@ -317,9 +362,9 @@ public:
     /// Compute new bounding box based on handle drag (unclamped; see
     /// resizeRectForHandle, which carries the GitHub #433 derivation).
     QRectF computeNewRect(HandlePosition handle, QPointF currentPos,
-                          float rotationRadians) const {
+                          float rotationRadians, bool keepAspect) const {
         return resizeRectForHandle(handle, originalRect_, currentPos - dragStart_,
-                                   rotationRadians);
+                                   rotationRadians, keepAspect);
     }
 
     /// Get cursor for a given handle position.
@@ -440,12 +485,16 @@ void ImageTool::mouseMoveEvent(QMouseEvent* event, QPointF pdfPos, float scale) 
         if (impl_->activeHandle_ != HandlePosition::None && impl_->activeHandle_ != HandlePosition::Rotation) {
             // Resizing via handle, held to the page clamp rule (see
             // clampResizedRectToPage in ImageTool.h).
+            // A corner keeps the image's width:height unless Shift is held
+            // (bugs.txt 2026-12-10); read live, so pressing or releasing
+            // Shift mid-drag switches at once.
             const float rot = impl_->images_[impl_->selectedIndex_].rotationRadians;
+            const bool keepAspect = !(event->modifiers() & Qt::ShiftModifier);
             QRectF newRect = impl_->pageRect_.isEmpty()
-                ? impl_->computeNewRect(impl_->activeHandle_, pdfPos, rot)
+                ? impl_->computeNewRect(impl_->activeHandle_, pdfPos, rot, keepAspect)
                 : clampResizedRectToPage(impl_->activeHandle_, impl_->originalRect_,
                                          pdfPos - impl_->dragStart_, rot,
-                                         impl_->pageRect_);
+                                         impl_->pageRect_, keepAspect);
             impl_->images_[impl_->selectedIndex_].boundingBox = newRect;
             impl_->images_[impl_->selectedIndex_].displayWidth = newRect.width();
             impl_->images_[impl_->selectedIndex_].displayHeight = newRect.height();
@@ -637,10 +686,42 @@ void ImageTool::keyPressEvent(QKeyEvent* event) {
     } else if (event->key() == Qt::Key_Escape) {
         deselect();
         event->accept();
+    } else if (const QPointF step = pdfe::core::arrowNudgeDelta(event); !step.isNull()) {
+        // ARROW-KEY NUDGE (bugs.txt 2026-12-10). With an image selected and no
+        // drag under way, an arrow moves it 1 pt (Shift: 10 pt) in page space
+        // (Up = towards the top of the page). The move is committed through
+        // resizeRequested exactly like a body drag's release (unchanged size,
+        // new origin, current rotation; ResizeImageCommand), so each nudge is
+        // one undo step. The page clamp applies (clampMovedRectToPage). With
+        // nothing selected the key is ignored, so the canvas scrolls.
+        if (impl_->selectedIndex_ < 0 || impl_->dragging_ ||
+            impl_->selectedIndex_ >= static_cast<int>(impl_->images_.size())) {
+            event->ignore();
+            return;
+        }
+        auto& img = impl_->images_[impl_->selectedIndex_];
+        const QRectF before = img.boundingBox;
+        const QRectF after = impl_->pageRect_.isEmpty()
+            ? before.translated(step)
+            : clampMovedRectToPage(before, step, impl_->pageRect_);
+        event->accept();  // consumed even at the page limit: never scrolls instead
+        if (after == before) {
+            return;
+        }
+        img.boundingBox = after;
+        // placementRectForVisibleRect's "original" is the rect before this
+        // nudge (it only matters for a cropped image).
+        impl_->originalRect_ = before;
+        const std::string name = img.xobjectName;  // handlers re-enumerate
+        const QRectF full = placementRectForVisibleRect(img, before, after);
+        emit resizeRequested(name, full.width(), full.height(), full.x(), full.y(),
+                             visualClockwiseDegrees(img));
+        emit repaintRequested();
     } else {
         event->ignore();
     }
 }
+
 
 void ImageTool::paint(QPainter& painter, float scale) {
     if (impl_->selectedIndex_ < 0 || impl_->selectedIndex_ >= static_cast<int>(impl_->images_.size())) {
@@ -669,9 +750,18 @@ void ImageTool::paint(QPainter& painter, float scale) {
 
     // LIVE PREVIEW. The page tiles still show the image where it was until the
     // edit is committed on release, so during a drag the user saw only an
-    // outline move. Wash out the old position, then draw the image's own
-    // pixels at the in-progress geometry -- bbox for move/resize, plus the
-    // pending angle for a rotation -- so the result is visible while dragging.
+    // outline move. Cover the old position with the page as it is WITHOUT
+    // this placement, then draw the image's own pixels at the in-progress
+    // geometry -- bbox for move/resize, plus the pending angle for a rotation
+    // -- so the result is visible while dragging.
+    //
+    // The old position used to get a 75% white wash, which left a faded copy
+    // of the image (the "ghost", reported 2026-12-10) and hid whatever lies
+    // beneath a transparent image. Now the footprint is filled with the paper
+    // colour the canvas paints under every page, and the page render without
+    // the placement is drawn over it, both clipped to the footprint so not a
+    // pixel outside it changes. If that render fails, the footprint shows
+    // bare paper (no ghost; content beneath is then not shown until release).
     if (impl_->dragging_ && !impl_->preview_.isNull()) {
         const bool rotating = impl_->activeHandle_ == HandlePosition::Rotation;
         const float liveDeg = baseDeg + (rotating ? impl_->pendingRotation_ : 0.0f);
@@ -679,11 +769,23 @@ void ImageTool::paint(QPainter& painter, float scale) {
                                     : bbox != impl_->originalRect_;
         if (moved) {
             const QPointF oc = impl_->originalRect_.center();
+            QTransform orient;
+            orient.translate(oc.x(), oc.y());
+            orient.rotate(baseDeg);
+            orient.translate(-oc.x(), -oc.y());
+            QPainterPath footprint;
+            footprint.addPolygon(orient.map(QPolygonF(impl_->originalRect_)));
+            footprint.closeSubpath();
+            const qreal dpr = painter.device() ? painter.device()->devicePixelRatioF() : 1.0;
+            const float renderScale = std::clamp(static_cast<float>(scale * dpr), 0.25f, 8.0f);
+            impl_->ensureUnderlay(footprint.boundingRect(), renderScale);
             painter.save();
-            painter.translate(oc);
-            painter.rotate(baseDeg);
-            painter.translate(-oc);
-            painter.fillRect(impl_->originalRect_, QColor(255, 255, 255, 190));
+            painter.setClipPath(footprint, Qt::IntersectClip);
+            painter.fillPath(footprint, impl_->paperColour_);
+            if (!impl_->underlay_.isNull()) {
+                painter.setRenderHint(QPainter::SmoothPixmapTransform);
+                painter.drawImage(impl_->underlayRegion_, impl_->underlay_);
+            }
             painter.restore();
         }
         painter.save();
@@ -901,6 +1003,21 @@ bool ImageTool::selectLast() {
     return true;
 }
 
+QColor ImageTool::paperColourForTest() const
+{
+    return impl_->paperColour_;
+}
+
+void ImageTool::setPaperColour(const QColor& colour)
+{
+    if (colour.isValid()) impl_->paperColour_ = colour;
+}
+
+QImage ImageTool::previewPixelsForTest() {
+    impl_->buildPreview();
+    return impl_->preview_;
+}
+
 bool ImageTool::hasLivePreviewForTest() const {
     return impl_->dragging_ && !impl_->preview_.isNull();
 }
@@ -951,7 +1068,7 @@ void ImageTool::setImagesForTest(std::vector<PageImageInfo> images, int selectIn
 }
 
 QRectF resizeRectForHandle(HandlePosition handle, const QRectF& original,
-                           QPointF delta, float rotationRadians) {
+                           QPointF delta, float rotationRadians, bool keepAspect) {
     // GitHub #433: the handles belong to the image's OWN frame. original is
     // the upright rect in that frame (centred on the visible centre), and the
     // page shows it turned by -rotationRadians about its centre. The
@@ -963,6 +1080,36 @@ QRectF resizeRectForHandle(HandlePosition handle, const QRectF& original,
     QRectF newRect = original;
     if (rotationRadians != 0.0f) {
         delta = rotateAbout(delta, QPointF(0.0, 0.0), rotationRadians);
+    }
+
+    const bool corner = handle == HandlePosition::TopLeft || handle == HandlePosition::TopRight ||
+                        handle == HandlePosition::BottomLeft || handle == HandlePosition::BottomRight;
+    if (keepAspect && corner && original.width() > 0.0 && original.height() > 0.0) {
+        // Aspect-locked corner (see ImageTool.h). sx/sy: the direction the
+        // dragged corner grows the rect in the image's frame.
+        const bool right = handle == HandlePosition::TopRight || handle == HandlePosition::BottomRight;
+        const bool bottom = handle == HandlePosition::BottomLeft || handle == HandlePosition::BottomRight;
+        const double sx = right ? 1.0 : -1.0;
+        const double sy = bottom ? 1.0 : -1.0;
+        const double W = original.width(), H = original.height();
+        // The free corner would give (W + sx*dx, H + sy*dy); its projection
+        // onto the diagonal direction (W, H) gives the common scale.
+        const double wantW = W + sx * delta.x();
+        const double wantH = H + sy * delta.y();
+        double s = (wantW * W + wantH * H) / (W * W + H * H);
+        s = std::max(s, std::max(10.0 / W, 10.0 / H));
+        const double nw = s * W, nh = s * H;
+        const QPointF anchor(right ? original.left() : original.right(),
+                             bottom ? original.top() : original.bottom());
+        newRect = QRectF(QPointF(right ? anchor.x() : anchor.x() - nw,
+                                 bottom ? anchor.y() : anchor.y() - nh),
+                         QSizeF(nw, nh));
+        if (rotationRadians != 0.0f) {
+            const QPointF localShift = newRect.center() - original.center();
+            const QPointF pageShift = rotateAbout(localShift, QPointF(0.0, 0.0), -rotationRadians);
+            newRect.moveCenter(original.center() + pageShift);
+        }
+        return newRect;
     }
 
     switch (handle) {
@@ -1053,24 +1200,27 @@ QRectF clampMovedRectToPage(const QRectF& original, QPointF delta, const QRectF&
 
 QRectF clampResizedRectToPage(HandlePosition handle, const QRectF& original,
                               QPointF delta, float rotationRadians,
-                              const QRectF& pageRect) {
+                              const QRectF& pageRect, bool keepAspect) {
     if (pageRect.isEmpty()) {
-        return resizeRectForHandle(handle, original, delta, rotationRadians);
+        return resizeRectForHandle(handle, original, delta, rotationRadians, keepAspect);
     }
     const QPointF oc = original.center();
     const QRectF region = allowedCentreRegion(pageRect, oc);
     // A resize that already obeys the rule is left exactly as it is.
-    const QRectF free = resizeRectForHandle(handle, original, delta, rotationRadians);
+    const QRectF free = resizeRectForHandle(handle, original, delta, rotationRadians, keepAspect);
     if (centreAllowed(free.center(), region)) {
         return free;
     }
+    const bool lockedCorner =
+        keepAspect && (handle == HandlePosition::TopLeft || handle == HandlePosition::TopRight ||
+                       handle == HandlePosition::BottomLeft || handle == HandlePosition::BottomRight);
 
-    switch (handle) {
+    switch (lockedCorner ? HandlePosition::None : handle) {
     case HandlePosition::TopLeft:
     case HandlePosition::TopRight:
     case HandlePosition::BottomLeft:
     case HandlePosition::BottomRight:
-        // A corner moves the centre by delta / 2 on the page, at any rotation
+        // A free corner moves the centre by delta / 2 on the page, at any rotation
         // (the frame change in and out of the image's axes cancels).
         delta.setX(std::clamp(delta.x(), 2.0 * (region.left() - oc.x()),
                               2.0 * (region.right() - oc.x())));
@@ -1113,22 +1263,23 @@ QRectF clampResizedRectToPage(HandlePosition handle, const QRectF& original,
         break;
     }
 
-    QRectF r = resizeRectForHandle(handle, original, delta, rotationRadians);
+    QRectF r = resizeRectForHandle(handle, original, delta, rotationRadians, keepAspect);
     if (!centreAllowed(r.center(), region)) {
-        // Only the 10 pt minimum-size floor can shift the centre past the
-        // analytic limit above. Fall back to the largest fraction of the
+        // A locked corner (no analytic limit: its centre does not move by
+        // delta / 2), or the 10 pt minimum-size floor shifting the centre past
+        // the analytic limit above. Fall back to the largest fraction of the
         // drag that keeps the rule (fraction 0 is the start, which does).
         double good = 0.0, bad = 1.0;
         for (int i = 0; i < 40; ++i) {
             const double mid = 0.5 * (good + bad);
             if (centreAllowed(resizeRectForHandle(handle, original, delta * mid,
-                                                  rotationRadians).center(), region)) {
+                                                  rotationRadians, keepAspect).center(), region)) {
                 good = mid;
             } else {
                 bad = mid;
             }
         }
-        r = resizeRectForHandle(handle, original, delta * good, rotationRadians);
+        r = resizeRectForHandle(handle, original, delta * good, rotationRadians, keepAspect);
     }
     return r;
 }

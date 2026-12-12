@@ -1,0 +1,69 @@
+%PDF-1.7
+%‚„œ”
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R /AcroForm 4 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /Helv 11 0 R >> >> /Contents 12 0 R /Annots [5 0 R 6 0 R 8 0 R 9 0 R 13 0 R 14 0 R] >>
+endobj
+4 0 obj
+<< /Fields [5 0 R 6 0 R 7 0 R 9 0 R 13 0 R 14 0 R] /SigFlags 0 /DA (/Helv 0 Tf 0 g) /DR << /Font << /Helv 11 0 R >> >> >>
+endobj
+5 0 obj
+<< /Type /Annot /Subtype /Widget /FT /Tx /T (Name) /Rect [72 700 300 724] /F 4 /P 3 0 R /DA (/Helv 12 Tf 0 g) /V () >>
+endobj
+6 0 obj
+<< /Type /Annot /Subtype /Widget /FT /Sig /T (ClientSignature) /TU (Sign here) /Rect [72 560 300 620] /F 4 /P 3 0 R >>
+endobj
+7 0 obj
+<< /T (approvals) /FT /Sig /Kids [8 0 R] >>
+endobj
+8 0 obj
+<< /Type /Annot /Subtype /Widget /Parent 7 0 R /T (manager) /Rect [72 440 300 500] /F 4 /P 3 0 R >>
+endobj
+9 0 obj
+<< /Type /Annot /Subtype /Widget /FT /Sig /T (Witness) /Ff 1 /Rect [72 320 300 380] /F 4 /P 3 0 R >>
+endobj
+11 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
+endobj
+12 0 obj
+<< /Length 219 >>
+stream
+BT /Helv 11 Tf 72 740 Td (Externally authored signature fields) Tj ET
+BT /Helv 9 Tf 72 625 Td (ClientSignature) Tj ET
+BT /Helv 9 Tf 72 505 Td (approvals.manager) Tj ET
+BT /Helv 9 Tf 72 385 Td (Witness, read-only) Tj ET
+endstream
+endobj
+13 0 obj
+<< /Type /Annot /Subtype /Widget /FT /Sig /T (StackA) /Rect [320 560 540 620] /F 4 /P 3 0 R >>
+endobj
+14 0 obj
+<< /Type /Annot /Subtype /Widget /FT /Sig /T (StackB) /Rect [320 560 540 620] /F 4 /P 3 0 R >>
+endobj
+xref
+0 15
+0000000000 65535 f 
+0000000015 00000 n 
+0000000080 00000 n 
+0000000137 00000 n 
+0000000315 00000 n 
+0000000452 00000 n 
+0000000586 00000 n 
+0000000720 00000 n 
+0000000779 00000 n 
+0000000894 00000 n 
+0000000000 65535 f 
+0000001010 00000 n 
+0000001081 00000 n 
+0000001351 00000 n 
+0000001462 00000 n 
+trailer
+<< /Size 15 /Root 1 0 R >>
+startxref
+1573
+%%EOF

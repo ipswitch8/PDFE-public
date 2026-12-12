@@ -234,6 +234,36 @@ private:
 };
 
 /**
+ * @brief Move a form field's widget from one /Rect to another (arrow-key
+ * nudge, bugs.txt 2026-12-10). execute and redo write @p newRect, undo
+ * writes @p oldRect, each through FormManager::setFieldRect. Never merges:
+ * every nudge is its own undo step. A rect the manager refuses (bad index)
+ * reports failed() so UndoManager keeps it off the stack.
+ */
+class MoveFormFieldCommand : public pdfe::commands::Command {
+public:
+    MoveFormFieldCommand(FormManager* manager, pdfe::core::Page* page, int widgetIndex,
+                         QRectF oldRect, QRectF newRect);
+
+    void execute() override;
+    void undo() override;
+    void redo() override;
+    [[nodiscard]] std::string description() const override;
+    [[nodiscard]] int pageIndex() const override;
+    void rebindPage(pdfe::core::Page* page) override;
+    [[nodiscard]] bool failed() const override { return executed_ && !applied_; }
+
+private:
+    FormManager* manager_;
+    pdfe::core::Page* page_;
+    int widgetIndex_;
+    QRectF oldRect_;
+    QRectF newRect_;
+    bool executed_ = false;
+    bool applied_ = false;
+};
+
+/**
  * @brief GitHub #460: set a text, combo or list field's default appearance
  * (/DA font, size and colour) through FormManager::setFieldDefaultAppearance.
  *

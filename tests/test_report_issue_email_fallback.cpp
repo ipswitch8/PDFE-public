@@ -35,10 +35,50 @@
 #include <QLabel>
 #include <QPushButton>
 #include <QString>
+#include <QEventLoop>
+#include <QThread>
+
+#ifdef Q_OS_WIN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 using pdfe::ui::MainWindow;
 
 namespace {
+
+// Let any other process that is reading the clipboard finish before the
+// next write, and only then read it. Qt's Windows clipboard is an OLE data
+// object that renders ON DEMAND, on this thread. Under RDP, rdpclip opens the
+// clipboard as soon as it changes and asks this process for the text; that
+// request is a message this thread must pump. While it is unanswered the
+// clipboard stays open, and the next write fails. Qt says so on stderr:
+//   OleSetClipboard: Failed to set mime data (text/plain) on clipboard:
+//   COM error 0x800401d0: OpenClipboard Failed
+// (CLIPBRD_E_CANT_OPEN), measured 2026-12-11 on an RDP session, 4/4 runs in a
+// row, the copy reading back empty. The sibling FailedMailto... test pumps
+// events between its writes (it clicks a real button) and passed throughout.
+//
+// Pumping first, rather than retrying a failed read, keeps the assertion
+// exact: the value read is what the clipboard holds, and a copy that never
+// wrote still reads back the seed and fails.
+QString clipboardTextAfterOtherReadersFinish()
+{
+    QClipboard* clip = QApplication::clipboard();
+    if (!clip) return {};
+    for (int i = 0; i < 100; ++i) {
+        QApplication::processEvents(QEventLoop::AllEvents, 10);
+#ifdef Q_OS_WIN
+        if (!GetOpenClipboardWindow()) break;
+#else
+        break;
+#endif
+        QThread::msleep(10);
+    }
+    return clip->text();
+}
 
 class ReportIssueEmailFallbackTest : public ::testing::Test {
 protected:
@@ -146,13 +186,18 @@ TEST_F(ReportIssueEmailFallbackTest, CopyActionPlacesSupportAddressOnClipboard)
     if (QClipboard* clip = QApplication::clipboard()) {
         clip->setText(QStringLiteral("something-else"));
     }
+    // Premise: the seed is really on the clipboard before the copy, so a copy
+    // that never wrote is caught. Reading it through the helper also lets any
+    // other reader of the seed finish before the copy writes.
+    ASSERT_EQ(clipboardTextAfterOtherReadersFinish(), QStringLiteral("something-else"))
+        << "the clipboard did not accept the seed value; the test cannot run";
 
     MainWindow::copyReportIssueEmailToClipboard();
 
     ASSERT_NE(QApplication::clipboard(), nullptr);
-    EXPECT_EQ(QApplication::clipboard()->text(),
-              QStringLiteral("pdfe@itwerx.net"));
-    EXPECT_EQ(QApplication::clipboard()->text(), MainWindow::reportIssueEmail());
+    const QString copied = clipboardTextAfterOtherReadersFinish();
+    EXPECT_EQ(copied, QStringLiteral("pdfe@itwerx.net"));
+    EXPECT_EQ(copied, MainWindow::reportIssueEmail());
 }
 
 }  // namespace

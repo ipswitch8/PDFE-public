@@ -1,4 +1,5 @@
 #include "SelectTool.h"
+#include "core/ArrowNudge.h"
 #include <QPainter>
 #include <QPen>
 #include <QMouseEvent>
@@ -247,10 +248,29 @@ QString SelectTool::handleCentroidsDebug() const
     return out;  // trailing ';' is harmless (Python split drops empties)
 }
 
-QRectF SelectTool::computeResizedRect(Handle handle, QPointF currentPdf) const
+QRectF SelectTool::computeResizedRect(Handle handle, QPointF currentPdf, bool keepAspect) const
 {
     QPointF delta = currentPdf - dragStartPdf_;
     QRectF newRect = dragStartRect_;
+
+    const bool corner = handle == Handle::TopLeft || handle == Handle::TopRight ||
+                        handle == Handle::BottomLeft || handle == Handle::BottomRight;
+    const QRectF start = dragStartRect_.normalized();
+    if (keepAspect && corner && start.width() > 0.0 && start.height() > 0.0) {
+        // Aspect-locked corner (see SelectTool.h), the same rule as
+        // ImageTool's resizeRectForHandle: one scale for both sides.
+        const bool right = handle == Handle::TopRight || handle == Handle::BottomRight;
+        const bool bottom = handle == Handle::BottomLeft || handle == Handle::BottomRight;
+        const double W = start.width(), H = start.height();
+        const double wantW = W + (right ? delta.x() : -delta.x());
+        const double wantH = H + (bottom ? delta.y() : -delta.y());
+        double s = (wantW * W + wantH * H) / (W * W + H * H);
+        s = std::max(s, std::max(10.0 / W, 10.0 / H));
+        const double nw = s * W, nh = s * H;
+        const double ax = right ? start.left() : start.right();
+        const double ay = bottom ? start.top() : start.bottom();
+        return QRectF(QPointF(right ? ax : ax - nw, bottom ? ay : ay - nh), QSizeF(nw, nh));
+    }
 
     switch (handle) {
     case Handle::TopLeft:
@@ -325,6 +345,10 @@ void SelectTool::onMousePress(QMouseEvent* event, int pageIndex, QPointF pdfPoin
             isDragging_ = true;
             dragStartPdf_ = pdfPoint;
             dragStartRect_ = selectedAnnotRect_;
+            // A stamp's corners keep its ratio (bugs.txt 2026-12-10); other
+            // annotations (shapes, notes, markup) keep free corners.
+            dragLocksAspect_ =
+                manager_->getAnnotation(page_, selectedAnnotIndex_).type == AnnotationType::Stamp;
             return;
         }
     }
@@ -404,7 +428,9 @@ void SelectTool::onMouseMove(QMouseEvent* event, int pageIndex, QPointF pdfPoint
     }
 
     if (activeHandle_ != Handle::None) {
-        selectedAnnotRect_ = computeResizedRect(activeHandle_, pdfPoint);
+        selectedAnnotRect_ = computeResizedRect(
+            activeHandle_, pdfPoint,
+            dragLocksAspect_ && !(event->modifiers() & Qt::ShiftModifier));
     } else {
         double dx = pdfPoint.x() - dragStartPdf_.x();
         double dy = pdfPoint.y() - dragStartPdf_.y();
@@ -510,7 +536,9 @@ void SelectTool::onMouseRelease(QMouseEvent* event, int pageIndex, QPointF pdfPo
     }
 
     if (activeHandle_ != Handle::None) {
-        QRectF newRect = computeResizedRect(activeHandle_, pdfPoint);
+        QRectF newRect = computeResizedRect(
+            activeHandle_, pdfPoint,
+            dragLocksAspect_ && !(event && (event->modifiers() & Qt::ShiftModifier)));
 
         if (annotationMoved) {
             annotationMoved(sourcePageIndex, selectedAnnotIndex_, dragStartRect_, newRect);
@@ -601,6 +629,34 @@ void SelectTool::onKeyPress(QKeyEvent* event)
                 selectionCleared();
             if (annotationDeleted)
                 annotationDeleted(pageIndex, annotIndex);
+            event->accept();
+            return;
+        }
+    }
+
+    // ARROW-KEY NUDGE (bugs.txt 2026-12-10): the selected annotation(s),
+    // image stamps included, move 1 pt (Shift: 10 pt; core/ArrowNudge.h) in
+    // page space through annotationMoved -- the same undoable callback a
+    // body drag's release uses (MainWindow pushes a ModifyAnnotationCommand),
+    // so each nudge is one undo step. Nothing selected, or a drag under way:
+    // the key falls through to the ignore() below and the canvas scrolls.
+    if (const QPointF step = pdfe::core::arrowNudgeDelta(event);
+        !step.isNull() && !isDragging_ && !isRubberBanding_) {
+        if (!selectedAnnotIndices_.empty()) {
+            for (int idx : selectedAnnotIndices_) {
+                const QRectF old = manager_->getAnnotation(page_, idx).rect;
+                if (annotationMoved)
+                    annotationMoved(currentPageIndex_, idx, old, old.translated(step));
+            }
+            event->accept();
+            return;
+        }
+        if (selectedAnnotIndex_ >= 0) {
+            const QRectF old = selectedAnnotRect_;
+            const QRectF moved = old.translated(step);
+            if (annotationMoved)
+                annotationMoved(currentPageIndex_, selectedAnnotIndex_, old, moved);
+            selectedAnnotRect_ = moved;
             event->accept();
             return;
         }

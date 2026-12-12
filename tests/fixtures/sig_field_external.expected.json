@@ -1,0 +1,23 @@
+{
+  "pageCount": 1,
+  "isEncrypted": false,
+  "hasForm": true,
+  "hasForms": true,
+  "hasAnnotations": false,
+  "hasImages": false,
+  "pdfVersion": "1.7",
+  "fileSize": 1939,
+  "origin": "generated",
+  "category_tags": [
+    "no-encryption",
+    "has-form"
+  ],
+  "scripts": [
+    "ascii"
+  ],
+  "contentKind": "vector-text",
+  "description": "ui-bugs-2026-12-10. Unsigned signature fields authored outside PDFE (tooltip-labelled, fully-qualified, read-only, and two stacked on the same rect) plus one text field, for the Select-tool click-to-sign tests. Hand-written by gen_sig_field_external.py; see tests/fixtures/README.md.",
+  "page_count": 1,
+  "has_xref_repair": false,
+  "fixture_type": "vector-text"
+}

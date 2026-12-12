@@ -131,7 +131,8 @@ public:
     /// would, so handle hit-testing/dragging works deterministically.
     void selectByIndex(int pageIndex, int annotIndex) override;
 
-private:
+public:
+    /// A selection handle (public so tests can name one).
     enum class Handle {
         None,
         TopLeft,
@@ -145,8 +146,30 @@ private:
         Rotate
     };
 
+private:
     Handle hitTestHandle(QPointF pdfPoint) const;
-    QRectF computeResizedRect(Handle handle, QPointF currentPdf) const;
+public:
+    /// The rect a handle drag gives (dragStartRect_ moved by the drag since
+    /// the press). With @p keepAspect a CORNER keeps the start rect's
+    /// width:height: the drag is projected onto the rect's diagonal for one
+    /// scale, floored so neither side drops below 10, the opposite corner
+    /// fixed (bugs.txt 2026-12-10). Edges and keepAspect = false are free.
+    /// Public for tests; the tool passes keepAspect = a Stamp annotation is
+    /// being resized and Shift is not held.
+    QRectF computeResizedRect(Handle handle, QPointF currentPdf, bool keepAspect = false) const;
+    /// TEST SEAM. Begin a handle drag of the selected annotation from
+    /// @p startPdf with start rect @p startRect, as a press on @p handle does.
+    void beginHandleDragForTest(Handle handle, QPointF startPdf, const QRectF& startRect)
+    {
+        activeHandle_ = handle;
+        isDragging_ = true;
+        dragStartPdf_ = startPdf;
+        dragStartRect_ = startRect;
+    }
+    /// TEST SEAM. Whether the current handle drag locks a corner's ratio
+    /// (set at the press: the annotation is a Stamp).
+    bool dragLocksAspectForTest() const { return dragLocksAspect_; }
+private:
     double computeRotation(QPointF currentPdf) const;
 
     AnnotationManager* manager_ = nullptr;
@@ -158,6 +181,9 @@ private:
     QPointF dragStartPdf_;
     QRectF dragStartRect_;
     Handle activeHandle_ = Handle::None;
+    /// The annotation being resized is a Stamp (image or text stamp): its
+    /// corners keep its ratio unless Shift is held. Set at the handle press.
+    bool dragLocksAspect_ = false;
     float lastZoom_ = 1.0f;
     std::optional<AnnotationData> clipboard_;
 

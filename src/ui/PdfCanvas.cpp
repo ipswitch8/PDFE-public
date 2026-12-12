@@ -1,4 +1,5 @@
 #include "PdfCanvas.h"
+#include "core/ArrowNudge.h"
 #include <QFile>
 #include <QTextStream>
 #include "../core/Document.h"
@@ -848,6 +849,10 @@ void PdfCanvas::paintEvent(QPaintEvent* event)
             painter.save();
             painter.translate(tileOriginX, tileOriginY);
             painter.scale(zoomLevel_, zoomLevel_);
+            // The paper the page is painted on (white; the HC Base colour in
+            // High-Contrast mode), so the spot a dragged image leaves shows it.
+            imageTool_->setPaperColour(
+                AccessibilityHelper::adaptColor(QColor(Qt::white), QPalette::Base));
             imageTool_->paint(painter, zoomLevel_);
             painter.restore();
         }
@@ -1406,6 +1411,18 @@ void PdfCanvas::mousePressEvent(QMouseEvent* event)
                 return;
             }
 
+            // A Select-tool click on a signature field signs it (or says why
+            // it cannot). Consumed: the Select tool must not also select the
+            // widget and leave a half-started drag behind the signing modal.
+            if (event->button() == Qt::LeftButton && signatureFieldClickRequested &&
+                dynamic_cast<pdfe::annotations::SelectTool*>(
+                    currentTool_.get()) != nullptr &&
+                signatureFieldClickRequested(pageIdx, pdfPoint)) {
+                update();
+                event->accept();
+                return;
+            }
+
             // DCA 0128. The Select tool is the tool a document opens with, and
             // it never filled a form field: a press on one selected the widget
             // as an annotation. When the owner switches to the form editor for
@@ -1830,6 +1847,15 @@ void PdfCanvas::keyPressEvent(QKeyEvent* event)
         }
     }
 
+    // Arrow-key nudge (bugs.txt 2026-12-10): while a text span is being
+    // edited the arrows belong to that editor. TextEditTool takes Left/Right
+    // and ignores Up/Down so they scroll; an arrow it ignored must NOT go on
+    // to nudge a selected image instead. (Only the image tool needs the
+    // guard: an annotation / form tool cannot be installed alongside the
+    // text-edit tool -- setTextEditTool() clears it, and vice versa.)
+    const bool textEditing = textEditTool_ && textEditTool_->isEditing();
+    const bool arrowReservedForTextEdit = textEditing && pdfe::core::isArrowKey(event->key());
+
     if (textEditTool_) {
         textEditTool_->onKeyPress(event);
         update();
@@ -1840,7 +1866,7 @@ void PdfCanvas::keyPressEvent(QKeyEvent* event)
         // to the canvas-level navigation handler below so scrolling still works.
         // Pipeline 3e7c1a05 phase-1 (UX fix).
     }
-    if (imageTool_) {
+    if (imageTool_ && !arrowReservedForTextEdit) {
         imageTool_->keyPressEvent(event);
         if (event->isAccepted()) {
             update();

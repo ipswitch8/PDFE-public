@@ -294,6 +294,24 @@ public:
     /// it switched.
     bool switchToFormFillAt(int pageIndex, QPointF pdfPoint);
 
+    /// Select-tool signing (PdfCanvas::signatureFieldClickRequested). If
+    /// (pageIndex, pdfPoint) is on a signature field, take the click and
+    /// return true: an unsigned, unlocked field starts the signing flow for
+    /// THAT field (deferred to the next event-loop turn, like the Form Tool
+    /// route, so the press handler returns before the modal opens); a signed
+    /// or read-only one shows a status-bar message saying why nothing is
+    /// signed. Returns false, and changes nothing, everywhere else.
+    bool signatureFieldClickAt(int pageIndex, QPointF pdfPoint);
+
+    /// Test seams for the canvas signing route. The number of times the
+    /// sign flow (signTargetField) was entered, the signature-only widget
+    /// index it was last entered for (-1 before the first), and the last
+    /// user-visible message a signature-field click produced instead of a
+    /// sign flow (empty when the click started one).
+    int signFlowEntryCountForTesting() const { return signFlowEntryCount_; }
+    int lastSignFlowTargetWidgetForTesting() const { return lastSignFlowTargetWidget_; }
+    QString lastSignatureClickFeedbackForTesting() const { return lastSignatureClickFeedback_; }
+
     /// Pipeline E phase-13: test seam for /Launch link follow. When set,
     /// followLinkAt() routes the launch decision through this callback
     /// instead of showing a QMessageBox + QDesktopServices::openUrl.
@@ -2587,6 +2605,13 @@ private:
     /// the start of each sign flow. Test oracle for the suppressed-dialog
     /// error paths.
     QString lastSigningErrorForTesting_;
+    /// Counters behind signFlowEntryCountForTesting() and friends.
+    int signFlowEntryCount_ = 0;
+    int lastSignFlowTargetWidget_ = -1;
+    QString lastSignatureClickFeedback_;
+    /// Show and record the message for a signature-field click that does
+    /// not start a sign flow.
+    void reportSignatureClickFeedback(const QString& message);
 
     // Image manipulation
     std::unique_ptr<pdfe::image::ImageManager> imageManager_;

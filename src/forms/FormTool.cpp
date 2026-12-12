@@ -1,6 +1,7 @@
 #include "FormTool.h"
 
 #include "core/Utf8.h"
+#include "core/ArrowNudge.h"
 
 #include <cstddef>
 #include "FormManager.h"
@@ -1130,7 +1131,11 @@ bool FormTool::cancelInProgress() {
 }
 
 void FormTool::onKeyPress(QKeyEvent* event) {
-    if (!page_) return;
+    if (!page_) {
+        // Unbound: nothing of ours to act on; let the canvas have the key.
+        if (event) event->ignore();
+        return;
+    }
 
     // form-field-bugs phase-6, bug-4 (delete half): a field SELECTED but NOT
     // being edited is removed by Delete/Backspace. Before this, onKeyPress
@@ -1164,6 +1169,40 @@ void FormTool::onKeyPress(QKeyEvent* event) {
         // The field is gone; drop the now-stale selection/edit state so the next
         // repaint or hit-test cannot dereference a removed widget index.
         deselectField();
+        return;
+    }
+
+    // ARROW-KEY NUDGE (bugs.txt 2026-12-10). A field that is SELECTED but NOT
+    // being edited moves 1 pt (Shift: 10 pt; core/ArrowNudge.h) in page space,
+    // one undoable MoveFormFieldCommand per press. While a text field IS being
+    // edited the arrows belong to the caret (the isEditing_ text path below):
+    // this branch is skipped. With nothing selected the arrow is ignore()d so
+    // the canvas scrolls (Qt delivers key events already accepted, and
+    // PdfCanvas stops at an accepted one; GitHub #186 contract).
+    if (pdfe::core::isArrowKey(event->key()) && !isEditing_) {
+        const QPointF step = pdfe::core::arrowNudgeDelta(event);
+        if (selectedWidget_ < 0 || step.isNull()) {
+            event->ignore();
+            return;
+        }
+        QRectF oldRect;
+        try {
+            oldRect = manager_->getFormField(page_, selectedWidget_).rect;
+        } catch (const std::exception&) {
+            event->ignore();  // stale index: never consume a key for nothing
+            return;
+        }
+        const QRectF newRect = oldRect.translated(step);
+        const int widgetIndex = selectedWidget_;
+        bool handled = false;
+        if (moveSelectedField) {
+            handled = moveSelectedField(page_->index(), widgetIndex, oldRect, newRect);
+        }
+        if (!handled && undoManager_) {
+            undoManager_->execute(std::make_unique<MoveFormFieldCommand>(
+                manager_, page_, widgetIndex, oldRect, newRect));
+        }
+        event->accept();
         return;
     }
 

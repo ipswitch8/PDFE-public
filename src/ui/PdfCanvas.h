@@ -234,6 +234,20 @@ public:
     /// false, and changes nothing, everywhere else.
     std::function<bool(int pageIndex, QPointF pdfPoint)> formFieldFillRequested;
 
+    /// Select-tool signing. Called for a left press while the SELECT tool is
+    /// active, before formFieldFillRequested. The owner returns true when
+    /// (pageIndex, pdfPoint) is on a signature field and it has taken the
+    /// click (the signing flow for an unsigned field, a status message for a
+    /// signed or locked one); the canvas then consumes the press so the
+    /// Select tool does not also start a drag on the widget. Returns false,
+    /// and changes nothing, everywhere else.
+    ///
+    /// Before this existed a click on an existing signature field under the
+    /// Select tool (the tool a document opens with) did nothing at all: the
+    /// fill hook above left signatures to the Select tool, which has no
+    /// signing behaviour.
+    std::function<bool(int pageIndex, QPointF pdfPoint)> signatureFieldClickRequested;
+
     // HiDPI
     float devicePixelRatio() const;
 

@@ -4037,6 +4037,29 @@
       "contentKind": "unknown"
     },
     {
+      "path": "tests/fixtures/ghost_drag.pdf",
+      "relPath": "ghost_drag.pdf",
+      "fileSize": 1673,
+      "sizeCategory": "small",
+      "pageCount": 1,
+      "pagesCategory": "single",
+      "isEncrypted": false,
+      "needsPass": false,
+      "pdfVersion": "1.7",
+      "hasForm": false,
+      "hasAnnotations": false,
+      "hasImages": true,
+      "hasXrefStreams": false,
+      "isLinearized": false,
+      "hasOutputIntent": false,
+      "hasStructTree": false,
+      "pdfaClaim": null,
+      "encryption": {},
+      "scripts": [],
+      "hasText": false,
+      "contentKind": "scanned-image-only"
+    },
+    {
       "path": "tests/fixtures/hf_adversarial.pdf",
       "relPath": "hf_adversarial.pdf",
       "fileSize": 597,
@@ -6299,6 +6322,31 @@
       "contentKind": "vector-text"
     },
     {
+      "path": "tests/fixtures/sig_field_external.pdf",
+      "relPath": "sig_field_external.pdf",
+      "fileSize": 1939,
+      "sizeCategory": "small",
+      "pageCount": 1,
+      "pagesCategory": "single",
+      "isEncrypted": false,
+      "needsPass": false,
+      "pdfVersion": "1.7",
+      "hasForm": true,
+      "hasAnnotations": false,
+      "hasImages": false,
+      "hasXrefStreams": false,
+      "isLinearized": false,
+      "hasOutputIntent": false,
+      "hasStructTree": false,
+      "pdfaClaim": null,
+      "encryption": {},
+      "scripts": [
+        "ascii"
+      ],
+      "hasText": true,
+      "contentKind": "vector-text"
+    },
+    {
       "path": "tests/fixtures/sig_fieldmdp_locked.pdf",
       "relPath": "sig_fieldmdp_locked.pdf",
       "fileSize": 10678,
@@ -6522,6 +6570,29 @@
       ],
       "hasText": true,
       "contentKind": "vector-text"
+    },
+    {
+      "path": "tests/fixtures/smask_images.pdf",
+      "relPath": "smask_images.pdf",
+      "fileSize": 2601,
+      "sizeCategory": "small",
+      "pageCount": 1,
+      "pagesCategory": "single",
+      "isEncrypted": false,
+      "needsPass": false,
+      "pdfVersion": "1.7",
+      "hasForm": false,
+      "hasAnnotations": false,
+      "hasImages": true,
+      "hasXrefStreams": false,
+      "isLinearized": false,
+      "hasOutputIntent": false,
+      "hasStructTree": false,
+      "pdfaClaim": null,
+      "encryption": {},
+      "scripts": [],
+      "hasText": false,
+      "contentKind": "scanned-image-only"
     },
     {
       "path": "tests/fixtures/state_leak_ts.pdf",
@@ -7884,5 +7955,5 @@
       "contentKind": "vector-text"
     }
   ],
-  "count": 322
+  "count": 325
 }

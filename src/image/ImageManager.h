@@ -2,9 +2,14 @@
 
 #include "image/ImageData.h"
 #include <QImage>
+#include <array>
 #include <memory>
 #include <string>
 #include <vector>
+
+extern "C" {
+typedef struct fz_pixmap fz_pixmap;
+}
 
 namespace pdfe::core {
 class MuPdfContext;
@@ -85,9 +90,32 @@ public:
         const pdfe::core::Page* page, const pdfe::core::Document* doc,
         int imageIndex, const std::string& outputPath);
 
-    /// Extract an image as a QImage.
+    /// Extract an image as a QImage: the image XObject's own samples.
+    ///
+    /// By default its /SMask (a separate image XObject) is NOT applied: an
+    /// extract is the image's pixels, not the page's composite (decided,
+    /// docs/image-placement-model.md, ImageExtractDecisionTest). With
+    /// @p applySoftMask the mask is applied as the alpha channel, the way the
+    /// page draws the image: the live drag preview needs that, or every
+    /// transparent pixel shows as the colour stored under it (black for a
+    /// PNG; reported 2026-12-10).
     QImage extractImage(
-        const pdfe::core::Page* page, const pdfe::core::Document* doc, int imageIndex);
+        const pdfe::core::Page* page, const pdfe::core::Document* doc, int imageIndex,
+        bool applySoftMask = false);
+
+    /// The page inside @p region (rendered fitz frame: Y-down, the frame of
+    /// PageImageInfo::boundingBox) as it would look WITHOUT one image
+    /// placement: everything the page draws there except the image drawn with
+    /// the matrix @p placementCtm (PageImageInfo::pageCtm, unit square ->
+    /// rendered page frame). Rendered at @p scale pixels per point onto a
+    /// transparent background, like Page::render; the caller paints the paper
+    /// under it. Used by ImageTool so the spot an image is being dragged away
+    /// from shows what lies beneath it instead of a white wash (reported
+    /// 2026-12-10). Annotations and widgets are drawn as fz_run_page draws
+    /// them. A second placement with exactly the same matrix (an image
+    /// stamped twice in one place) is left out too. Null on failure.
+    QImage renderRegionWithoutPlacement(const pdfe::core::Page* page, const QRectF& region,
+                                        const std::array<float, 6>& placementCtm, float scale);
 
     // --- Undo support (opaque void* wrapping pdf_obj*) ---
 
@@ -104,9 +132,24 @@ public:
     /// Release a saved reference without restoring.
     void releaseRef(void* ref);
 
+    /// TEST SEAM. How many image draws the last renderRegionWithoutPlacement
+    /// left out (1 for one placement; 0 when the matrix matched nothing).
+    int lastSkippedPlacementDrawsForTest() const { return lastSkippedPlacementDraws_; }
+
 private:
+    int lastSkippedPlacementDraws_ = 0;
     class Impl;
     std::unique_ptr<Impl> impl_;
 };
+
+/// The QImage extractImage builds from a decoded colour pixmap @p use (gray or
+/// RGB, with or without its own alpha) and an optional mask pixmap @p m of the
+/// same size (its first component is coverage; ignored when the size
+/// differs). Without a mask, gray, RGB and RGB-with-alpha keep their direct
+/// layouts (Grayscale8, RGB888, premultiplied RGBA). With a mask, and for gray
+/// with alpha, the result is premultiplied RGBA. Null for any other layout.
+/// Exposed so the layouts no PDF test document produces (gray with its own
+/// alpha comes only from JPX, which is off by default) can be tested.
+QImage pixmapSamplesToQImage(const fz_pixmap* use, const fz_pixmap* m);
 
 } // namespace pdfe::image

@@ -226,11 +226,14 @@ TEST(ImagePageClampTest, ResizeThatKeepsTheCentreOnThePageMatchesTheUnclampedRes
 
 TEST(ImagePageClampTest, CornerResizePastThePageCornerStopsWithTheCentreOnIt)
 {
+    // FREE corner (keepAspect = false, Shift held; since bugs.txt 2026-12-10
+    // a plain corner keeps the ratio, see the locked test below).
     // Bottom-right handle dragged far beyond the bottom-right page corner:
     // the centre moves by delta/2, so it stops exactly on that corner, with
     // the top-left (the anchor) where it was.
     const QRectF orig(400.0, 600.0, 150.0, 100.0);
-    QRectF r = clampResizedRectToPage(HandlePosition::BottomRight, orig, QPointF(5000, 5000), 0.0f, kPage);
+    QRectF r = clampResizedRectToPage(HandlePosition::BottomRight, orig, QPointF(5000, 5000), 0.0f, kPage,
+                                      /*keepAspect=*/false);
     EXPECT_NEAR(r.center().x(), kPage.right(), 1e-6);
     EXPECT_NEAR(r.center().y(), kPage.bottom(), 1e-6);
     EXPECT_NEAR(r.left(), orig.left(), 1e-6);
@@ -238,11 +241,40 @@ TEST(ImagePageClampTest, CornerResizePastThePageCornerStopsWithTheCentreOnIt)
 
     // Top-left handle past the top-left page corner.
     const QRectF nearTl(10.0, 10.0, 200.0, 100.0);
-    r = clampResizedRectToPage(HandlePosition::TopLeft, nearTl, QPointF(-5000, -5000), 0.0f, kPage);
+    r = clampResizedRectToPage(HandlePosition::TopLeft, nearTl, QPointF(-5000, -5000), 0.0f, kPage,
+                               /*keepAspect=*/false);
     EXPECT_NEAR(r.center().x(), 0.0, 1e-6);
     EXPECT_NEAR(r.center().y(), 0.0, 1e-6);
     EXPECT_NEAR(r.right(), nearTl.right(), 1e-6);
     EXPECT_NEAR(r.bottom(), nearTl.bottom(), 1e-6);
+}
+
+// The same drags with the default aspect-locked corner: the rect grows with
+// its ratio until the centre reaches the FIRST page edge it meets, then stops
+// (the other axis cannot follow without distorting it). Anchor kept.
+TEST(ImagePageClampTest, LockedCornerResizePastThePageCornerStopsAtTheFirstEdgeKeepingTheRatio)
+{
+    const QRectF orig(400.0, 600.0, 150.0, 100.0);
+    QRectF r = clampResizedRectToPage(HandlePosition::BottomRight, orig, QPointF(5000, 5000), 0.0f, kPage);
+    EXPECT_NEAR(r.width() / r.height(), orig.width() / orig.height(), 1e-9);
+    EXPECT_NEAR(r.left(), orig.left(), 1e-6);
+    EXPECT_NEAR(r.top(), orig.top(), 1e-6);
+    EXPECT_GT(r.width(), orig.width()) << "it grew";
+    EXPECT_LE(r.center().x(), kPage.right() + 1e-3);
+    EXPECT_LE(r.center().y(), kPage.bottom() + 1e-3);
+    const bool onAnEdge = std::abs(r.center().x() - kPage.right()) < 1e-2 ||
+                          std::abs(r.center().y() - kPage.bottom()) < 1e-2;
+    EXPECT_TRUE(onAnEdge) << "stopped short of every edge: " << r.center().x() << "," << r.center().y();
+
+    const QRectF nearTl(10.0, 10.0, 200.0, 100.0);
+    r = clampResizedRectToPage(HandlePosition::TopLeft, nearTl, QPointF(-5000, -5000), 0.0f, kPage);
+    EXPECT_NEAR(r.width() / r.height(), 2.0, 1e-9);
+    EXPECT_NEAR(r.right(), nearTl.right(), 1e-6);
+    EXPECT_NEAR(r.bottom(), nearTl.bottom(), 1e-6);
+    EXPECT_GE(r.center().x(), -1e-3);
+    EXPECT_GE(r.center().y(), -1e-3);
+    EXPECT_TRUE(std::abs(r.center().x()) < 1e-2 || std::abs(r.center().y()) < 1e-2)
+        << r.center().x() << "," << r.center().y();
 }
 
 TEST(ImagePageClampTest, EdgeResizePastAnEdgeStopsWithTheCentreOnIt)
@@ -419,9 +451,9 @@ protected:
         QMouseEvent e(QEvent::MouseButtonPress, p, p, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
         tool_->mousePressEvent(&e, p, 1.0f);
     }
-    void moveTo(QPointF p)
+    void moveTo(QPointF p, Qt::KeyboardModifiers mods = Qt::NoModifier)
     {
-        QMouseEvent e(QEvent::MouseMove, p, p, Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+        QMouseEvent e(QEvent::MouseMove, p, p, Qt::NoButton, Qt::LeftButton, mods);
         tool_->mouseMoveEvent(&e, p, 1.0f);
     }
     void release(QPointF p)
@@ -498,14 +530,32 @@ TEST_F(ImagePageBoundsTest, MoveFarOffTheTopLeftCornerPinsTheCentreToIt)
 
 TEST_F(ImagePageBoundsTest, ResizeHandleDraggedFarOutsideStopsAtTheRule)
 {
+    // Shift held: the free corner (a plain corner keeps the ratio since
+    // bugs.txt 2026-12-10; the locked case is the next test).
     const QRectF before = bbox();
     ASSERT_EQ(tool_->hitTestHandleForTest(before.bottomRight(), 1.0f), HandlePosition::BottomRight);
     press(before.bottomRight());
-    moveTo(before.bottomRight() + QPointF(5000, 5000));
+    moveTo(before.bottomRight() + QPointF(5000, 5000), Qt::ShiftModifier);
     EXPECT_NEAR(bbox().center().x(), pageRect_.right(), 1e-3);
     EXPECT_NEAR(bbox().center().y(), pageRect_.bottom(), 1e-3);
     EXPECT_NEAR(bbox().left(), before.left(), 1e-3) << "the anchor corner stays put";
     EXPECT_NEAR(bbox().top(), before.top(), 1e-3);
+}
+
+TEST_F(ImagePageBoundsTest, LockedCornerDraggedFarOutsideKeepsTheRatioAndTheRule)
+{
+    const QRectF before = bbox();
+    press(before.bottomRight());
+    moveTo(before.bottomRight() + QPointF(5000, 5000));
+    const QRectF r = bbox();
+    EXPECT_NEAR(r.width() / r.height(), before.width() / before.height(), 1e-6);
+    EXPECT_NEAR(r.left(), before.left(), 1e-3) << "the anchor corner stays put";
+    EXPECT_NEAR(r.top(), before.top(), 1e-3);
+    EXPECT_LE(r.center().x(), pageRect_.right() + 1e-3);
+    EXPECT_LE(r.center().y(), pageRect_.bottom() + 1e-3);
+    EXPECT_TRUE(std::abs(r.center().x() - pageRect_.right()) < 1e-2 ||
+                std::abs(r.center().y() - pageRect_.bottom()) < 1e-2)
+        << "stopped at the first edge the centre meets";
 }
 
 TEST_F(ImagePageBoundsTest, RotatedImageMovedFarOutsideKeepsItsCentreOnThePage)
