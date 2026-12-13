@@ -572,6 +572,17 @@ bool PdfCanvas::bindToolToPage(int pageIdx)
     auto page = document_->page(pageIdx);
     if (!page) return false;
 
+    // Crash report 2026-12-13 (SIGSEGV placing a second form field after
+    // typing into the first). setPage() runs the tool's page-CHANGING hook
+    // before it moves page_, and that hook works on the page being left:
+    // FormTool commits an open text edit through it. So the outgoing Page has
+    // to outlive setPage(). Assigning toolPage_ first freed it, and the commit
+    // then read a freed Page (Page::fzPage <- FormManager::getFormField <-
+    // FormTool::commitEdit <- onPageChangingImpl <- here). It took a press on
+    // a different page while an edit was open, which on a multi-page document
+    // is how the next field gets placed. `outgoing` is released on return,
+    // after the tool has left it.
+    std::unique_ptr<pdfe::core::Page> outgoing = std::move(toolPage_);
     toolPage_ = std::move(page);
     toolPageIndex_ = pageIdx;
     currentTool_->setPage(toolPage_.get());

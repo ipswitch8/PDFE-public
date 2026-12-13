@@ -1074,6 +1074,7 @@ add_executable(pdfe_tests
     test_form_textfield_state.cpp
     test_form_textfield_model.cpp
     test_form_textfield_ui.cpp
+    test_form_second_field_after_typing.cpp
     test_form_reconcile.cpp
     test_multi_document_open.cpp
     test_insert_image_options.cpp
